@@ -38,7 +38,7 @@ jobs:
       - name: Build insight-server sidecar (PyInstaller)
         run: |
           pip install -r backend/requirements.txt
-          pyinstaller --onefile --name insight-server-${{ matrix.triple }} backend/run_server.py --distpath src-tauri/binaries --add-data $PWD/backend/migrations:migrations
+          pyinstaller --onefile --name insight-server-${{ matrix.triple }} backend/run_server.py --distpath src-tauri/binaries --add-data backend/migrations:migrations --workpath pybuild --specpath pybuild
           chmod +x src-tauri/binaries/insight-server-${{ matrix.triple }}${{ matrix.binext }}
         shell: bash
 
