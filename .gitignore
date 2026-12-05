@@ -1,0 +1,16 @@
+# 依赖/构建产物
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/binaries/*
+build/
+__pycache__/
+.venv/
+*.pyc
+backend/.pytest_cache/
+
+# 本地数据（绝不入库）
+data/
+*.duckdb
+*.duckdb.wal
+app-icon.png

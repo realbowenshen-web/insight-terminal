@@ -1,0 +1,75 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest        # Apple Silicon（老板自用）
+            args: --target aarch64-apple-darwin
+            triple: aarch64-apple-darwin
+            binext: ""
+          - platform: macos-13            # Intel Mac
+            args: --target x86_64-apple-darwin
+            triple: x86_64-apple-darwin
+            binext: ""
+          - platform: windows-latest      # 客户端 Windows x64
+            args: --target x86_64-pc-windows-msvc
+            triple: x86_64-pc-windows-msvc
+            binext: ".exe"
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build insight-server sidecar (PyInstaller)
+        run: |
+          pip install -r backend/requirements.txt
+          pyinstaller --onefile --name insight-server-${{ matrix.triple }} backend/run_server.py --distpath src-tauri/binaries --add-data $PWD/backend/migrations:migrations
+          chmod +x src-tauri/binaries/insight-server-${{ matrix.triple }}${{ matrix.binext }}
+        shell: bash
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install frontend deps
+        run: npm install
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Build & release (tauri-action)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "洞见终端 ${{ github.ref_name }}"
+          releaseBody: "自动构建：Mac(Apple Silicon/Intel) + Windows x64。更新通道已签名。"
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}
