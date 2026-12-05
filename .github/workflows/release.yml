@@ -79,9 +79,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          SIGS=$(find src-tauri/target -name "*.sig" -type f || true)
-          echo "found sigs: $SIGS"
-          [ -n "$SIGS" ] && gh release upload "${{ github.ref_name }}" --clobber $SIGS
+          SIGS=$(python3 -c "import glob;print('\n'.join(glob.glob('src-tauri/target/**/bundle/**/*.sig', recursive=True)))")
+          echo "found sigs:"; echo "$SIGS"
+          if [ -n "$SIGS" ]; then gh release upload "${{ github.ref_name }}" --clobber $SIGS; else echo "无签名文件，跳过"; fi
         shell: bash
 
   updater-json:
