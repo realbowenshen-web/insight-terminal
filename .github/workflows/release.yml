@@ -73,3 +73,28 @@ jobs:
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Upload updater signatures (.sig)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SIGS=$(find src-tauri/target -name "*.sig" -type f || true)
+          echo "found sigs: $SIGS"
+          [ -n "$SIGS" ] && gh release upload "${{ github.ref_name }}" --clobber $SIGS
+        shell: bash
+
+  updater-json:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download signatures & build latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download "${{ github.ref_name }}" -p "*.sig" -D sigs
+          python3 scripts/make_latest_json.py "${{ github.ref_name }}" sigs latest.json
+          cat latest.json
+          gh release upload "${{ github.ref_name }}" latest.json --clobber
