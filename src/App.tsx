@@ -74,8 +74,12 @@ function useUpdater() {
     (async () => {
       try {
         const { check } = await import("@tauri-apps/plugin-updater");
+        const { getVersion } = await import("@tauri-apps/api/app");
+        const cur = await getVersion();
         const upd = await check();
-        if (upd?.available) setInfo({ version: upd.version });
+        // 插件只给 available，不给"差多少"。装的就是最新版却弹"有更新"，
+        // 用户点进去又被告知"已是最新" —— 这种横幅比不弹更糟，所以自己再比一次版本号。
+        if (upd?.available && upd.version !== cur) setInfo({ version: upd.version });
       } catch (e) {
         setMsg(`更新检查失败：${String(e)}`);
       }

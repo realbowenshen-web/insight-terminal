@@ -107,6 +107,10 @@ export function StockView({
           <div className="row gap8">
             <span className="muted tiny">
               {data.kline.source ?? "—"} · 共 {data.kline.total} 根
+              {/* 复权口径跟着源走：新浪日K未复权，东财/腾讯前复权。
+                  不标出来，用户会把两套口径的价格当成同一套。 */}
+              {data.kline.fqt === "none" ? " · 未复权"
+                : data.kline.fqt === "qfq" ? " · 前复权" : ""}
               {data.kline.truncated
                 ? `（显示最近 ${data.kline.returned} 根）` : ""}
               {data.kline.dropped_missing_close

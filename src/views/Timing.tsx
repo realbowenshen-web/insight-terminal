@@ -144,7 +144,12 @@ export function TimingView() {
             <div className="ratio-legend">
               <span className="up">看多 {pctPlain((timing.bullish_ratio ?? 0) * 100)}</span>
               <span className="down">看空 {pctPlain((1 - (timing.bullish_ratio ?? 0)) * 100)}</span>
-              <span className="muted tiny">{timing.bars} 根日K · 源 {timing.source ?? "—"}</span>
+              {/* 口径必须标：新浪日K不复权，除权日前后会跳空。不写出来，
+                  用户会以为这条曲线和东财前复权是同一套口径。 */}
+              <span className="muted tiny">
+                {timing.bars} 根日K · 源 {timing.source ?? "—"}
+                {timing.fqt === "none" ? " · 未复权" : timing.fqt === "qfq" ? " · 前复权" : ""}
+              </span>
             </div>
 
             <div className="signal-grid mt12">

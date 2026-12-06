@@ -16,30 +16,45 @@ export class ApiError extends Error {
   }
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** 带重试的请求。
+ *
+ * 为什么必须重试：sidecar 是 PyInstaller onefile，启动要解包（本机实测 1~4 秒），
+ * 而窗口是立刻显示的。不重试的话首屏必然报一次"本机服务未响应"，
+ * 用户看到的是"装好了但坏了"——即使 2 秒后服务已就绪（血证 2026-12-06）。
+ * 只对**连不上**（status 0）重试；服务真返回 4xx/5xx 就照实抛，不要拿重试掩盖错误。
+ */
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  let resp: Response;
-  try {
-    resp = await fetch(API_BASE + path, {
-      ...init,
-      headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
-    });
-  } catch (e) {
-    throw new ApiError(0, `本机服务未响应（${API_BASE}）。${
-      e instanceof Error ? e.message : String(e)}`);
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    let resp: Response;
+    try {
+      resp = await fetch(API_BASE + path, {
+        ...init,
+        headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+      });
+    } catch (e) {
+      lastErr = e;
+      await sleep(300 * (attempt + 1));   // 0.3s / 0.6s / 0.9s …累计约 6s
+      continue;
+    }
+    const text = await resp.text();
+    let body: unknown = null;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      body = { detail: text.slice(0, 500) };
+    }
+    if (!resp.ok) {
+      const d = (body as { detail?: unknown })?.detail;
+      const msg = typeof d === "string" ? d : JSON.stringify(d ?? body);
+      throw new ApiError(resp.status, msg);
+    }
+    return body as T;
   }
-  const text = await resp.text();
-  let body: unknown = null;
-  try {
-    body = text ? JSON.parse(text) : null;
-  } catch {
-    body = { detail: text.slice(0, 500) };
-  }
-  if (!resp.ok) {
-    const d = (body as { detail?: unknown })?.detail;
-    const msg = typeof d === "string" ? d : JSON.stringify(d ?? body);
-    throw new ApiError(resp.status, msg);
-  }
-  return body as T;
+  throw new ApiError(0, `本机服务未响应（${API_BASE}）。${
+    lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
 }
 
 // ---------------- 类型 ----------------
@@ -79,6 +94,8 @@ export interface KlineBlock {
   returned: number;
   truncated: boolean;
   source: string | null;
+  /** qfq 前复权 / none 未复权（新浪日K无复权参数）；null = 库内未知 */
+  fqt?: "qfq" | "none" | null;
   fetched: number | null;
   dropped_missing_close?: number;
   rows: Bar[];
@@ -251,6 +268,8 @@ export interface StrategyMeta {
 
 export interface TimingIndex {
   index: string; source: string | null; bars: number;
+  /** 复权口径：qfq 前复权 / none 未复权（新浪日K无复权参数）。null = 未知。 */
+  fqt?: "qfq" | "none" | null;
   last_close: number; ma20: number | null; ma60: number | null;
   above_ma20: boolean | null; above_ma60: boolean | null;
   bullish_count: number; total_strategies: number;

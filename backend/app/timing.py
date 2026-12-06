@@ -143,6 +143,7 @@ def index_timing(index_code: str = "000001", index_market: str = "sh") -> dict:
     m20, m60 = ind.sma(close, 20), ind.sma(close, 60)
     return {
         "index": index_code, "source": src, "bars": len(bars),
+        "fqt": sources.fqt_of(src),
         "last_close": round(close[-1], 2),
         "ma20": round(m20[-1], 2) if m20[-1] else None,
         "ma60": round(m60[-1], 2) if m60[-1] else None,

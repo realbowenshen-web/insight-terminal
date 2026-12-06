@@ -26,10 +26,10 @@ from .backtest import BacktestConfig, Bar, Backtester, CostModel, RiskConfig
 from .db import connect, db_path, migrate
 from .scanner import Filter
 from .scanner import scan as run_scan
-from .sources import FS_ALL_A, SourceError, fetch_kline_daily, parse_symbol
+from .sources import FS_ALL_A, SourceError, fetch_kline_daily, fqt_of, parse_symbol
 from .strategies import STRATEGIES, build, last_signals
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 BJ = timezone(timedelta(hours=8))
 
 app = FastAPI(title="InsightTerminal", version=VERSION)
@@ -61,44 +61,63 @@ def _sym(symbol: str) -> tuple[str, str]:
 
 
 _INSERT_KLINE = (
-    "INSERT OR REPLACE INTO kline_daily VALUES (?,?,?,?,?,?,?,?,?,?,?)"
+    # 12 列：symbol, market, date, open, close, high, low, volume, amount,
+    #         source, fqt, fetched_at —— 加列必须同步这里（0003 加入了 market）
+    "INSERT OR REPLACE INTO kline_daily VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
 )
 
 
 def _kline_series(code: str, market: str, refresh: bool = False,
                   want: int = 600) -> dict:
-    """日K序列（date 升序）。库里当日已取过就读库，否则走 东财->腾讯 回退链入库。
+    """日K序列（date 升序）。库里当日已取过就读库，否则走 东财->腾讯->新浪 回退链入库。
 
-    返回 total=库里该股全部根数；调用方自己决定展示多少（截断要对用户可见）。
+    返回 total=库里该标的全部根数；调用方自己决定展示多少（截断要对用户可见）。
+
+    **缓存键必须带 market**（血证 2026-12-06）：`symbol` 只有 6 位代码，
+    上证指数 000001 与平安银行 000001 在同一个键上，谁后写谁覆盖 ——
+    用户打开平安银行会读到上证指数的价格。所以读写一律
+    `WHERE symbol=? AND market=?`，主键见 migrations/0003。
+
+    **fqt 必须跟着源走**：东财/腾讯取的是前复权（fqt=1 / qfq），新浪日K
+    接口没有复权参数、是未复权价。把新浪的未复权价写进 fqt='qfq' 就是在
+    撒谎，会让回测把两套口径混算。所以换源重取时先清掉该标的旧行，
+    保证一条序列只有一种口径，并把 fqt 回传给调用方去标注。
     """
     conn = connect()
     try:
         fresh = conn.execute(
-            "SELECT count(*) FROM kline_daily WHERE symbol=? AND fqt='qfq' "
+            "SELECT count(*) FROM kline_daily WHERE symbol=? AND market=? "
             "AND fetched_at >= ?",
-            [code, _now_bj()[:10]],
+            [code, market, _now_bj()[:10]],
         ).fetchone()[0]
         source = None
         fetched = None
+        fqt = None
         if refresh or not fresh:
             rows, source = fetch_kline_daily(code, market, limit=want)
+            fqt = fqt_of(source)
             now = _now_bj()
+            conn.execute(
+                "DELETE FROM kline_daily WHERE symbol=? AND market=?",
+                [code, market],
+            )
             for r in rows:
                 conn.execute(_INSERT_KLINE, [
-                    code, r.date, r.open, r.close, r.high, r.low,
-                    r.volume, r.amount, source, "qfq", now,
+                    code, market, r.date, r.open, r.close, r.high, r.low,
+                    r.volume, r.amount, source, fqt, now,
                 ])
             fetched = len(rows)
         recs = conn.execute(
-            "SELECT date, open, close, high, low, volume, amount, source "
-            "FROM kline_daily WHERE symbol=? AND fqt='qfq' ORDER BY date",
-            [code],
+            "SELECT date, open, close, high, low, volume, amount, source, fqt "
+            "FROM kline_daily WHERE symbol=? AND market=? ORDER BY date",
+            [code, market],
         ).fetchall()
     finally:
         conn.close()
     return {
         "rows": recs,
         "source": source or (recs[-1][7] if recs else None),
+        "fqt": fqt or (recs[-1][8] if recs else None),
         "fetched": fetched,
         "total": len(recs),
     }
@@ -333,8 +352,10 @@ def get_kline_daily(
         raise HTTPException(502, str(e)) from None
     recs = s["rows"][-limit:]
     return {
-        "symbol": code, "total": s["total"], "returned": len(recs),
+        "symbol": code, "market": market,
+        "total": s["total"], "returned": len(recs),
         "truncated": s["total"] > len(recs), "source": s["source"],
+        "fqt": s["fqt"],
         "fetched": s["fetched"], "rows": [_bar_json(r) for r in recs],
     }
 
@@ -387,7 +408,7 @@ def get_stock(symbol: str, limit: int = Query(250, ge=30, le=1000),
         "quote": quote, "quote_error": quote_error,
         "kline": {
             "total": len(bars), "returned": take, "truncated": len(bars) > take,
-            "source": s["source"], "fetched": s["fetched"],
+            "source": s["source"], "fqt": s["fqt"], "fetched": s["fetched"],
             "dropped_missing_close": len(rows) - len(bars),
             "rows": [{"date": b.date, "open": b.open, "close": b.close,
                       "high": b.high, "low": b.low, "volume": b.volume}

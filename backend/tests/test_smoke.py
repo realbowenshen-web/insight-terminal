@@ -22,12 +22,13 @@ from app.main import app  # noqa: E402
 def test_migrate_creates_tables_and_is_idempotent():
     conn = connect()
     try:
-        # 0001 日K/元数据，0002 自选池/回测记录 —— 新增迁移必须同步这里
-        assert migrate(conn) == [1, 2]
+        # 0001 日K/元数据，0002 自选池/回测记录，0003 日K缓存加 market —— 新增迁移必须同步这里
+        assert migrate(conn) == [1, 2, 3]
         assert migrate(conn) == []  # 幂等
         cols = {r[1] for r in conn.execute(
             "PRAGMA table_info('kline_daily')").fetchall()}
-        assert {"symbol", "date", "open", "close", "source", "fqt"} <= cols
+        # market 必须在：上证 000001 与平安银行 000001 靠它区分（见 0003 迁移注释）
+        assert {"symbol", "market", "date", "open", "close", "source", "fqt"} <= cols
         t2 = {r[1] for r in conn.execute("PRAGMA table_info('watchlist')").fetchall()}
         assert {"code", "name", "note", "added_at", "group_name"} <= t2
         t3 = {r[1] for r in conn.execute("PRAGMA table_info('backtest_runs')").fetchall()}
@@ -126,8 +127,8 @@ def test_upsert_idempotent():
         for _ in range(2):
             conn.execute(
                 "INSERT OR REPLACE INTO kline_daily VALUES "
-                "(?,?,?,?,?,?,?,?,?,?,?)",
-                ["600519", row.date, row.open, row.close, row.high, row.low,
+                "(?,?,?,?,?,?,?,?,?,?,?,?)",
+                ["600519", "sh", row.date, row.open, row.close, row.high, row.low,
                  row.volume, row.amount, "eastmoney", "qfq", "2026-12-04T22:00:00+08:00"],
             )
         n = conn.execute(

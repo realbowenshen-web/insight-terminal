@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  这个文件会被 Tauri 合并进打包后的 Info.plist。
+
+  为什么必须有它：WebView 里的页面要从 `tauri://localhost` 去 fetch
+  `http://127.0.0.1:17877`（本机 sidecar）。macOS 的 ATS 默认**不放行明文 http**，
+  而且**只豁免 localhost 这类主机名，不豁免 127.0.0.1 这种 IP 字面量** ——
+  于是 App 打得开、界面却有、数据全空，控制台报 "Load failed"（血证 2026-12-06：
+  打包版显示"本机服务未响应"，而同一时刻 curl /health 正常）。
+  下面三个键都是"只放行本机回环"，不是关闭 ATS。
+-->
+<plist version="1.0">
+<dict>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>127.0.0.1</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+			</dict>
+			<key>localhost</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+			</dict>
+		</dict>
+	</dict>
+</dict>
+</plist>

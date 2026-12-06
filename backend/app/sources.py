@@ -51,7 +51,15 @@ def _http_get(url: str, params: dict | None = None, **kw: Any):
     return _session.get(url, params=params, **kw)
 
 
-def _get_json(url: str, params: dict, source: str) -> dict:
+def _get_json_any(url: str, params: dict, source: str):
+    """取 JSON 并完成"传输层 + 拦截页"两道判定，**不限定顶层是对象还是数组**。
+
+    为什么要拆出来：新浪日K接口（getKLineData）顶层是**数组**，早先只有
+    `_get_json` 强制 isinstance(dict)，数组会被判成"报文结构不符" ⇒ 新浪这个
+    最后一道兜底永远用不上（血证 2026-12-06：补完新浪当日测试，
+    `fetch_sina_kline` 直接报 `[sina] 报文结构不符: [{'day': ...`）。
+    WAF 判定必须两条路共用：返回 HTML 拦截页时要报"疑似拦截页"而不是"空数据"。
+    """
     try:
         r = _http_get(url, params)
     except requests.RequestException as e:
@@ -59,9 +67,13 @@ def _get_json(url: str, params: dict, source: str) -> dict:
     if r.status_code != 200:
         raise SourceError(source, f"HTTP {r.status_code}")
     try:
-        data = r.json()
+        return r.json()
     except (json.JSONDecodeError, ValueError):
         raise SourceError(source, "返回非 JSON（疑似拦截页），按源故障处理") from None
+
+
+def _get_json(url: str, params: dict, source: str) -> dict:
+    data = _get_json_any(url, params, source)
     if not isinstance(data, dict):
         raise SourceError(source, f"报文结构不符: {str(data)[:120]}")
     return data
@@ -170,16 +182,77 @@ def fetch_tencent(code: str, market: str, limit: int = 500) -> list[KlineRow]:
     return rows
 
 
-def fetch_kline_daily(code: str, market: str, limit: int = 500) -> tuple[list[KlineRow], str]:
+def fetch_sina_kline(code: str, market: str, limit: int = 500) -> list[KlineRow]:
+    """新浪日K —— **第三家兜底**，指数/个股/ETF 全覆盖。
+
+    为什么非要有它：2026-12-06 实测东财 `push2his` 直接 RemoteDisconnected、
+    腾讯 `ifzq` 返回 WAF 拦截页（HTTP 501）。只有两家时，指数择时整块变成
+    「网络失败 + HTTP 501」，用户读到的是"这个平台没有择时功能"。同一时刻新浪
+    给出完整 300 根，且 12-04 收盘 3618.689 与实时报价 3618.69 **完全一致**。
+
+    口径差异（必须写进返回值，不能假装和东财一样）：
+    - **不复权**（接口无 qfq 参数）。除权除息日前后会出现跳空，回测遇近期除权股会失真；
+      所以 `fetch_kline_daily` 会回传 fqt='none'，界面/缓存按"未复权"标注。
+    - **无成交额**（amount 恒为 None），不补 0。
+    - `datalen` 实测上限约 1023 根，超出按 1023 截断。
+    """
+    sym = f"{market}{code}"
+    datalen = max(1, min(int(limit), 1023))
+    data = _get_json_any(
+        "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+        "CN_MarketData.getKLineData",
+        {"symbol": sym, "scale": "240", "ma": "no", "datalen": str(datalen)},
+        "sina",
+    )
+    if not isinstance(data, list) or not data:
+        raise SourceError("sina", "返回空行集")
+    rows = []
+    for p in data:
+        if not isinstance(p, dict):
+            continue
+        day = str(p.get("day") or "")[:10]
+        if not day:
+            continue
+        rows.append(KlineRow(
+            day,
+            _num(p.get("open")), _num(p.get("close")),
+            _num(p.get("high")), _num(p.get("low")),
+            _num(p.get("volume")),
+            None,               # 该源不提供成交额 —— 缺失就是缺失
+        ))
+    if not rows:
+        raise SourceError("sina", "返回空行集")
+    return rows
+
+
+def fqt_of(source: str) -> str:
+    """该日K源的复权口径。新浪日K接口没有复权参数 ⇒ 'none'，其余为前复权。
+
+    单独成函数是为了让「口径」只有一个定义：缓存写入、接口回传、界面标注
+    三处都调它，避免某处写死字符串导致同一条序列被标成两种口径。
+    """
+    return "none" if source == "sina" else "qfq"
+
+
+def fetch_kline_daily(code: str, market: str,
+                      limit: int = 500) -> tuple[list[KlineRow], str]:
+    """日K：东财 → 腾讯 → 新浪。
+
+    **三家不是冗余，是必需**（2026-12-06 血证）：东财 `push2his` 整段
+    RemoteDisconnected，腾讯 `ifzq` 被 WAF 拦成 HTTP 501，两家同时不可用
+    在过去一周里发生过不止一次。只挂两家时择时页直接空白。
+
+    返回 (行集, 源名)。源名要一路传到界面与缓存 —— 不同源的口径不同
+    （新浪不复权、无成交额），不标出来就等于让用户把两套口径当一套用。
+    """
     errors = []
-    try:
-        return fetch_eastmoney(code, market, limit), "eastmoney"
-    except SourceError as e:
-        errors.append(str(e))
-    try:
-        return fetch_tencent(code, market, limit), "tencent"
-    except SourceError as e:
-        errors.append(str(e))
+    for name, fn in (("eastmoney", fetch_eastmoney),
+                     ("tencent", fetch_tencent),
+                     ("sina", fetch_sina_kline)):
+        try:
+            return fn(code, market, limit), name
+        except SourceError as e:
+            errors.append(str(e))
     raise SourceError("all", "；".join(errors))
 
 
