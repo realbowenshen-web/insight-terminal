@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  api, type Financials, type HolderResult, type MinuteData, type StockDetail,
+  api, type Financials, type HolderResult, type MarginData, type MinuteData,
+  type PerformanceForecast, type QualityReport, type StockDetail,
   type StockFlow, type StockValuation, type StrategyEvents,
 } from "../api";
 import { CandleChart, IntradayChart } from "../components/Charts";
@@ -40,6 +41,12 @@ export function StockView({
   const [minuteErr, setMinuteErr] = useState<string | null>(null);
   const [fin, setFin] = useState<Financials | null>(null);
   const [finErr, setFinErr] = useState<string | null>(null);
+  const [fc, setFc] = useState<PerformanceForecast | null>(null);
+  const [fcErr, setFcErr] = useState<string | null>(null);
+  const [mg, setMg] = useState<MarginData | null>(null);
+  const [mgErr, setMgErr] = useState<string | null>(null);
+  const [qa, setQa] = useState<QualityReport | null>(null);
+  const [qaErr, setQaErr] = useState<string | null>(null);
   // 策略历史触发：只在用户点开时取，一次一只策略，避免一进页面就打 11 个请求
   const [openStrat, setOpenStrat] = useState<string | null>(null);
   const [evMap, setEvMap] = useState<Record<string, StrategyEvents | string>>({});
@@ -135,6 +142,40 @@ export function StockView({
         if (alive) setFin(f);
       } catch (e) {
         if (alive) setFinErr(e instanceof Error ? e.message : String(e));
+      }
+    })();
+    return () => { alive = false; };
+  }, [symbol]);
+
+  // 预告 / 两融 / 异常信号：三个互不相关的端点，各自容错。
+  // 两融对非两融标的是 applicable=false（不是错），所以这里只接错误、不拦内容。
+  useEffect(() => {
+    let alive = true;
+    setFc(null); setFcErr(null);
+    setMg(null); setMgErr(null);
+    setQa(null); setQaErr(null);
+    void (async () => {
+      try {
+        const v = await api.forecast(symbol);
+        if (alive) setFc(v);
+      } catch (e) {
+        if (alive) setFcErr(e instanceof Error ? e.message : String(e));
+      }
+    })();
+    void (async () => {
+      try {
+        const v = await api.margin(symbol, 20);
+        if (alive) setMg(v);
+      } catch (e) {
+        if (alive) setMgErr(e instanceof Error ? e.message : String(e));
+      }
+    })();
+    void (async () => {
+      try {
+        const v = await api.quality(symbol);
+        if (alive) setQa(v);
+      } catch (e) {
+        if (alive) setQaErr(e instanceof Error ? e.message : String(e));
       }
     })();
     return () => { alive = false; };
@@ -389,6 +430,121 @@ export function StockView({
               </div>
               <div className="honest mt8">{fin.notes.join("；")}。近 6 期，新→旧。</div>
             </>
+        )}
+      </Panel>
+
+      <Panel
+        title="财报异常信号"
+        className="span-6"
+        extra={qa?.applicable && qa.counts ? (
+          <Badge tone={qa.counts.red > 0 ? "warn" : qa.counts.amber > 0 ? "warn" : "info"}>
+            {qa.summary}
+          </Badge>
+        ) : null}
+      >
+        {qaErr ? <ErrorBox error={qaErr} /> : !qa ? <Loading text="正在核对财报口径…" /> :
+          !qa.applicable ? <div className="empty">{qa.reason}</div> : (
+            <>
+              {qa.period_label ? (
+                <div className="tiny muted mb8">
+                  判定口径：{qa.period_label}
+                  {qa.degraded ? "（降级源，含金量类判据不适用）" : ""}
+                </div>
+              ) : null}
+              <table className="tbl metric-tbl">
+                <thead><tr><th>判据</th><th>结论</th><th>依据</th></tr></thead>
+                <tbody>
+                  {qa.flags.map((f) => (
+                    <tr key={f.key}>
+                      <td style={{ textAlign: "left", whiteSpace: "nowrap" }}>{f.name}</td>
+                      <td style={{ whiteSpace: "nowrap" }}>
+                        <Badge tone={f.level === "red" ? "down"
+                          : f.level === "amber" ? "warn"
+                            : f.level === "ok" ? "up" : ""}>
+                          {f.level === "red" ? "红" : f.level === "amber" ? "留意"
+                            : f.level === "ok" ? "正常" : "不适用"}
+                        </Badge>
+                      </td>
+                      <td style={{ textAlign: "left" }} className="muted tiny">{f.text}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div className="honest mt8">{qa.notes?.join("；")}。</div>
+            </>
+          )}
+      </Panel>
+
+      <Panel
+        title="业绩预告与快报"
+        className="span-6"
+        extra={fc?.applicable ? (
+          <span className="muted tiny">
+            {fc.forecasts.length} 条预告 · {fc.expresses.length} 份快报
+          </span>
+        ) : null}
+      >
+        {fcErr ? <ErrorBox error={fcErr} /> : !fc ? <Loading text="正在取业绩预告…" /> :
+          !fc.applicable ? <div className="empty">{fc.reason}</div> : (
+            <>
+              {fc.errors.length ? (
+                <div className="warn-bar tiny mb8">{fc.errors.join("；")}</div>
+              ) : null}
+              {fc.latest_forecast ? (
+                <div className="note-bar mb8" style={{ lineHeight: 1.7 }}>
+                  <div className="row between">
+                    <b>{fc.latest_forecast.period ?? "—"} · {fc.latest_forecast.type ?? "预告"}</b>
+                    {fc.latest_forecast.express_available
+                      ? <Badge tone="info">已有快报</Badge> : null}
+                  </div>
+                  <div className="tiny mt8">
+                    {fc.latest_forecast.subject === "营业收入" ? "营业收入" : "归母净利润"}
+                    {fc.latest_forecast.amount_lower === null ? "—" : (
+                      fc.latest_forecast.amount_upper !== null
+                      && fc.latest_forecast.amount_upper !== fc.latest_forecast.amount_lower
+                        ? ` ${money(fc.latest_forecast.amount_lower)} ~ ${money(fc.latest_forecast.amount_upper)}`
+                        : ` 约 ${money(fc.latest_forecast.amount_lower)}`
+                    )}
+                    {fc.latest_forecast.yoy_lower_pct === null ? "" :
+                      `（同比 ${fc.latest_forecast.yoy_lower_pct >= 0 ? "+" : ""}${fc.latest_forecast.yoy_lower_pct.toFixed(2)}%`
+                      + (fc.latest_forecast.yoy_upper_pct !== null
+                        && fc.latest_forecast.yoy_upper_pct !== fc.latest_forecast.yoy_lower_pct
+                        ? ` ~ ${fc.latest_forecast.yoy_upper_pct.toFixed(2)}%` : "") + "）"}
+                    {" · "}公告日 {fc.latest_forecast.notice_date ?? "—"}
+                  </div>
+                  {fc.latest_forecast.reason ? (
+                    <div className="tiny muted mt8">变动原因：{fc.latest_forecast.reason}</div>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="empty">该标的近期没有业绩预告</div>
+              )}
+
+              {fc.expresses.length ? (
+                <table className="tbl metric-tbl">
+                  <thead>
+                    <tr><th>报告期</th><th>营收</th><th>同比</th><th>净利</th><th>同比</th></tr>
+                  </thead>
+                  <tbody>
+                    {fc.expresses.slice(0, 4).map((e) => (
+                      <tr key={e.period ?? ""}>
+                        <td style={{ whiteSpace: "nowrap" }}>
+                          {e.period ?? "—"}
+                          <div className="cell-code">{e.notice_date ?? ""}</div>
+                        </td>
+                        <td className="num">{money(e.revenue)}</td>
+                        <td><Chg value={e.revenue_yoy_pct} suffix="%" /></td>
+                        <td className="num">{money(e.net_profit)}</td>
+                        <td><Chg value={e.net_profit_yoy_pct} suffix="%" /></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : (
+                <div className="tiny muted">没有业绩快报（不是每家公司每期都发）。</div>
+              )}
+              <div className="honest mt8">{fc.notes?.join("；")}。</div>
+            </>
           )}
       </Panel>
 
@@ -425,6 +581,56 @@ export function StockView({
                   <span className={`num ${trendClass(flow.main_total)}`}>{money(flow.main_total)}</span>
                 </div>
               ) : null}
+            </>
+          )}
+      </Panel>
+
+      <Panel
+        title="融资融券（杠杆资金）"
+        className="span-6"
+        extra={mg?.applicable && mg.latest ? (
+          <span className="muted tiny">最新 {mg.latest.date}</span>
+        ) : null}
+      >
+        {mgErr ? <ErrorBox error={mgErr} /> : !mg ? <Loading text="正在取两融数据…" /> :
+          !mg.applicable ? <div className="empty">{mg.reason}</div> : (
+            <>
+              <div className="mini-grid" style={{ gridTemplateColumns: "repeat(4, 1fr)" }}>
+                <Stat label="融资余额" value={money(mg.latest?.fin_balance)}
+                  hint="元" />
+                <Stat label="占流通市值" tone="flat"
+                  value={pctPlain(mg.latest?.fin_balance_pct_cap ?? null)} />
+                <Stat label={`近 ${mg.trend?.window ?? 0} 日融资净买入`}
+                  value={money(mg.trend?.fin_net_sum)}
+                  tone={(mg.trend?.fin_net_sum ?? 0) >= 0 ? "up" : "down"} />
+                <Stat label="连续净买入"
+                  value={mg.trend?.streak === null || mg.trend?.streak === undefined ? "—"
+                    : mg.trend.streak === 0 ? "方向不稳"
+                      : `${Math.abs(mg.trend.streak)} 天${mg.trend.streak > 0 ? "净买入" : "净卖出"}`}
+                  tone={(mg.trend?.streak ?? 0) > 0 ? "up" : (mg.trend?.streak ?? 0) < 0 ? "down" : "flat"} />
+              </div>
+              <table className="tbl metric-tbl" style={{ marginTop: 8 }}>
+                <thead>
+                  <tr><th>日期</th><th>融资余额</th><th>净买入</th><th>融券余额</th><th>涨跌</th></tr>
+                </thead>
+                <tbody>
+                  {mg.rows.slice(0, 8).map((r) => (
+                    <tr key={r.date}>
+                      <td>{r.date}</td>
+                      <td className="num muted">{money(r.fin_balance)}</td>
+                      <td className={`num ${trendClass(r.fin_net)}`}>{money(r.fin_net)}</td>
+                      <td className="num muted">{money(r.short_balance)}</td>
+                      <td><Chg value={r.change_pct} suffix="%" /></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div className="honest mt8">
+                融资余额{mg.trend?.fin_balance_change === null ? "" :
+                  `近 ${mg.trend?.window} 日${(mg.trend?.fin_balance_change ?? 0) >= 0 ? "增加" : "减少"} ${money(Math.abs(mg.trend?.fin_balance_change ?? 0))}（${pctPlain(mg.trend?.fin_balance_change_pct ?? null)}）`}
+                ；净买入天数 {mg.trend?.net_positive_days ?? "—"} 天 / 净卖出 {mg.trend?.net_negative_days ?? "—"} 天。
+                {mg.notes?.join("；")}。
+              </div>
             </>
           )}
       </Panel>

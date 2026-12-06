@@ -606,10 +606,16 @@ def search_funds(q: str, limit: int = 20) -> list[dict]:
 _DETAIL_TTL = 300.0
 _DETAIL_CACHE: dict[str, tuple[float, dict]] = {}
 
+#: F10 档案类（持仓 / 行业配置 / 费率表）的缓存。按季报更新，30 分钟不影响
+#: 新鲜度，但能把同一只基金的重复请求压到 1 次 —— 东财对连续请求会回 514。
+_F10_TTL = 1800.0
+_F10_CACHE: dict[str, tuple[float, Any]] = {}
+
 
 def clear_cache() -> None:
     _DETAIL_CACHE.clear()
     _RANK_CACHE.clear()
+    _F10_CACHE.clear()
 
 
 def _cache_get(k: str) -> dict | None:
@@ -749,6 +755,17 @@ _JJCC_ROW = re.compile(
 )
 _REPORT_DATE = re.compile(r"截止至：<font[^>]*>(\d{4}-\d{2}-\d{2})</font>")
 
+#: 境外持仓（QDII）是**另一套表格**：代码不是 6 位数字，而是 ISIN/当地代码
+#: （越南基金实测是 `VN000000VIC9`），单元格是 `<td class='toc'><span>` 而不是
+#: `<a>`。不认这套格式，QDII 基金的持仓面板会整块空白 —— 而它明明有数据。
+_JJCC_TOC_ROW = re.compile(
+    r"<tr><td>(\d+)</td><td class='toc'><span[^>]*>([^<]+)</span></td>"
+    r"<td[^>]*><span>([^<]+)</span></td>"
+    r".*?<td class='toc'>([\d.]+)%</td><td class='toc'>([\d,.\-]+)</td>"
+    r"<td class='toc'>([\d,.\-]+)</td></tr>",
+    re.S,
+)
+
 
 def _num_cn(s: str) -> float | None:
     t = (s or "").replace(",", "").strip()
@@ -761,7 +778,18 @@ def _num_cn(s: str) -> float | None:
 
 
 def _f10_html(kind: str, code: str, extra: str = "") -> str:
-    """天天基金 F10 档案接口。返回的是 `var apidata={content:"<html>"}`，不是 JSON。"""
+    """天天基金 F10 档案接口。返回的是 `var apidata={content:"<html>"}`，不是 JSON。
+
+    带缓存（30 分钟）。原因不是省流量，是**限流**：一次详情页会同时要
+    `jjcc`（持仓）和 `zqcc`（债券），再加上「盘中测算」又要一次持仓，
+    连续请求同一个端点会被东财回 **HTTP 514**（2026-12-06 实测），
+    表现为某一块数据忽然整块消失。缓存放在这一层，
+    测试 monkeypatch 掉本函数时缓存自然不参与。
+    """
+    ck = f"f10:{kind}:{code}:{extra}"
+    hit = _F10_CACHE.get(ck)
+    if hit and time.time() - hit[0] < _F10_TTL:
+        return hit[1]
     r = sources._http_get(
         "https://fundf10.eastmoney.com/FundArchivesDatas.aspx",
         {"type": kind, "code": code, **({"topline": "10"} if kind == "jjcc" else {}),
@@ -774,6 +802,7 @@ def _f10_html(kind: str, code: str, extra: str = "") -> str:
     text = r.text
     if "apidata" not in text:
         raise SourceError("eastmoney_f10", "响应无 apidata（疑似拦截）")
+    _F10_CACHE[ck] = (time.time(), text)
     return text
 
 
@@ -782,6 +811,10 @@ def holdings_detail(code: str) -> dict:
 
     为什么必须补权重：`pingzhongdata` 只给持仓**代码**，不给比例 ——
     界面只能显示一排名字，"重仓"和"试仓"看起来一模一样。
+
+    `a_share` 标记某一行是不是 A 股：QDII 的持仓是境外标的，行情源取不到
+    报价、也不能点进 A 股详情页。界面据此决定「能不能点」，
+    `intraday_estimate` 据此决定「算不算覆盖」，都靠这一个字段。
     """
     text = _f10_html("jjcc", code)
     rows = []
@@ -795,7 +828,21 @@ def holdings_detail(code: str) -> dict:
             "rank": rank, "code": m.group(2), "name": m.group(3),
             "weight": round(float(m.group(4)) / 100, 6),
             "shares": _num_cn(m.group(5)), "value": _num_cn(m.group(6)),
+            "a_share": True,
         })
+    if not rows:
+        # A 股表格一行都没匹配上时才走境外口径 —— 反过来先试境外会把
+        # 「A 股表格里恰好有 span」这种情况误判。
+        for m in _JJCC_TOC_ROW.finditer(text):
+            rank = int(m.group(1))
+            if rows and rank <= rows[-1]["rank"]:
+                break
+            rows.append({
+                "rank": rank, "code": m.group(2).strip(), "name": m.group(3),
+                "weight": round(float(m.group(4)) / 100, 6),
+                "shares": _num_cn(m.group(5)), "value": _num_cn(m.group(6)),
+                "a_share": False,
+            })
     dm = _REPORT_DATE.search(text)
     bonds = []
     try:
@@ -1114,4 +1161,419 @@ def dca_backtest(key: str, start: str, end: str, amount: float = 1000.0,
         "records": records[-80:],
         "curve": curve[-900:],
         "basis": "adj",
+    }
+
+
+# --------------------------------------------------------------- 行业配置（穿透）
+#
+# 端点：`api.fund.eastmoney.com/f10/HYPZ`（不是 `FundArchivesDatas.aspx?type=hytz`）
+# —— 后者实测只回 `var apidata=`，空的。同一个域名下有新旧两套接口，抓错就是整块空白。
+#
+# 三种基金三种表现，界面必须分清（都不是「取不到」）：
+#   - 境内股票型：给 N 个季度 × 十几个行业，带「同类平均」与「较上期变动」；
+#   - QDII：行业名用 GICS 口径（金融/房地产/消费者常用品），**没有**同类均值与变动；
+#   - 债券型：`QuarterInfos` 为空 —— 债券基金不披露行业配置，这是不适用。
+
+HYPZ_URL = "https://api.fund.eastmoney.com/f10/HYPZ"
+
+
+def _hypz_raw(code: str) -> dict:
+    """行业配置报文（带缓存）。单独抽出来，测试可以直接喂假报文。"""
+    ck = f"hypz:{code}"
+    hit = _F10_CACHE.get(ck)
+    if hit and time.time() - hit[0] < _F10_TTL:
+        return hit[1]
+    r = sources._http_get(HYPZ_URL, {"fundCode": code, "year": "", "callback": ""},
+                          timeout=20,
+                          headers={"Referer": f"https://fundf10.eastmoney.com/hytz_{code}.html"})
+    if r.status_code != 200:
+        raise SourceError("eastmoney_f10", f"行业配置 HTTP {r.status_code}")
+    try:
+        data = r.json()
+    except ValueError:
+        raise SourceError("eastmoney_f10", "行业配置返回非 JSON（疑似拦截页）") from None
+    if not isinstance(data, dict):
+        raise SourceError("eastmoney_f10", "行业配置报文结构不符")
+    _F10_CACHE[ck] = (time.time(), data)
+    return data
+
+
+def industry_allocation(code: str, quarters: int = 4) -> dict:
+    """基金行业配置：最新一季 + 环比变动 + 集中度。
+
+    `weight` 存**小数**（0.884 = 88.4%），与 holdings_detail 的 `weight` 同口径 ——
+    两个面板并排显示同一只基金的行业与个股占比，口径不一致就会对不上。
+    `change_pp` 是**百分点差**（+31.59 表示比上季多 31.59 个百分点），
+    它不是收益率，不能套 `pct()` 那个格式。
+    """
+    body = (_hypz_raw(code) or {}).get("Data") or {}
+    qs = body.get("QuarterInfos") or []
+    if not qs:
+        return {
+            "code": code, "applicable": False,
+            "reason": "该基金不披露行业配置（债券/货币类基金无此口径）",
+            "quarters": [], "latest": None, "concentration": None,
+            "source": "eastmoney_f10",
+        }
+
+    out_quarters = []
+    for q in qs[:max(1, quarters)]:
+        items = []
+        for x in (q.get("HYPZInfo") or []):
+            items.append({
+                "name": x.get("HYMC"),
+                "weight": _pct(_f(x.get("ZJZBL"))),
+                # 同类平均与环比变动：QDII 源里就是 null，留 None 不补 0
+                "peer_weight": _pct(_f(x.get("SAMMVPCTNV"))),
+                "change_pp": _f(x.get("PCTCP")),
+                "value_wan": _f(x.get("SZ")),
+            })
+        items.sort(key=lambda it: it["weight"] or 0, reverse=True)
+        out_quarters.append({
+            "period": (q.get("JZRQ") or "")[:10] or None,
+            "quarter": q.get("Quarter"),
+            "items": items,
+            "stock_weight": round(sum(it["weight"] or 0 for it in items), 6),
+            "has_peer": any(it["peer_weight"] is not None for it in items),
+        })
+
+    latest = out_quarters[0]
+    ws = [it["weight"] or 0 for it in latest["items"]]
+    concentration = {
+        "top1": round(ws[0], 6) if ws else None,
+        "top3": round(sum(ws[:3]), 6) if ws else None,
+        "top5": round(sum(ws[:5]), 6) if ws else None,
+        # 单一行业超过 50% 就是「押赛道」，与「行业分散」是两种风险，
+        # 用同一套评分去比会得出相反结论，所以单独给一个布尔值。
+        "single_industry_dominant": bool(ws and ws[0] >= 0.5),
+    }
+    return {
+        "code": code, "applicable": True, "reason": None,
+        "name": body.get("ShortName"),
+        "quarters": out_quarters,
+        "latest": latest,
+        "concentration": concentration,
+        "source": "eastmoney_f10",
+        "notes": [
+            "占净值比例为小数（0.884 = 88.4%）",
+            "较上期变动为百分点差，不是收益率",
+        ] + ([] if latest["has_peer"] else ["该基金源方未提供同类平均，无法做行业超低配比较"]),
+    }
+
+
+# --------------------------------------------------------------- 申赎费阶梯
+#
+# 费率表在 `fundf10.eastmoney.com/jjfl_{code}.html` 的静态 HTML 里（不是 JSON）。
+# 申购那段每行是 `<strike>原价</strike> | 优惠价`，赎回那段是持有天数区间。
+# **两个公式要按源方口径算**，不能用「金额 × 费率」：
+#   前端申购费 = 申购金额 − 申购金额 /（1 + 费率）
+#   赎回费 = 赎回金额 × 费率
+# 差别不小：买 1 万、费率 0.15%，按乘法算 15 元，按源方公式是 14.98 元。
+# 单笔差 2 分钱无所谓，但把「申购费」写成乘法会在对账时永远差一点点。
+
+FEE_URL = "https://fundf10.eastmoney.com/jjfl_{code}.html"
+
+# 段标题后面可能紧跟 `<a name="shfl"></a>`（赎回那段就有），所以不能要求
+# 紧接 `</label>` —— 写成「标签 + 文字」再靠下一段的位置切块才稳。
+_FEE_SECTION = re.compile(r'<label class="left">(认购费率|申购费率|赎回费率)')
+_FEE_ROW = re.compile(r"<tr><td[^>]*>(.*?)</td><td[^>]*>(.*?)</td></tr>", re.S)
+# 源方用这些占位符表示「这一档没有区间」（即不分档，单一费率）
+_PLACEHOLDER_LABEL = {"---", "--", "-", "—", "－", ""}
+
+
+def _strip(s: str) -> str:
+    return re.sub(r"<[^>]+>", "", s or "").replace("&nbsp;", " ").strip()
+
+
+def _amount_range(text: str) -> tuple[float | None, float | None]:
+    """「小于100万元」「大于等于100万元，小于500万元」→ (0, 1_000_000)。
+
+    区间**只用于查找**（用户输入金额落在哪一档），不参与费率计算。
+    解析不出来就给 (None, None)，由调用方按「无法判定」处理，不猜一个区间。
+    """
+    t = text.replace("，", ",").replace(" ", "")
+    def one(seg: str) -> float | None:
+        m = re.search(r"([\d.]+)\s*万?元", seg)
+        if not m:
+            return None
+        v = float(m.group(1))
+        return v * 10000 if ("万" in m.group(0)) else v
+    lo = hi = None
+    if "小于" in t and "大于" not in t:
+        hi = one(t)
+        lo = 0.0
+    elif "大于等于" in t and "小于" in t:
+        parts = t.split(",")
+        lo = one(parts[0])
+        hi = one(parts[1]) if len(parts) > 1 else None
+    elif "大于等于" in t:
+        lo = one(t)
+    return lo, hi
+
+
+def _days_range(text: str) -> tuple[float | None, float | None]:
+    """「小于等于6天」「大于等于7天，小于等于364天」→ (0, 6) / (7, 364)。"""
+    t = text.replace("，", ",").replace(" ", "")
+    nums = [float(x) for x in re.findall(r"(\d+)\s*天", t)]
+    if not nums:
+        return None, None
+    if "大于等于" in t and len(nums) >= 2:
+        return nums[0], nums[1]
+    if "大于等于" in t:
+        return nums[0], None
+    return 0.0, nums[0]
+
+
+def _rate(text: str) -> tuple[float | None, float | None]:
+    """费率文本 → (费率%, 每笔固定费)。
+
+    `1.50%` → (1.5, None)；`每笔1000元` → (None, 1000)。
+    固定费档（1000 万以上）**必须单独表示**：把它当成 1000% 会让费率表算出
+    一笔 10 亿的申购费。
+    """
+    t = _strip(text)
+    if "每笔" in t:
+        v = _f(re.search(r"([\d.]+)", t).group(1)) if re.search(r"([\d.]+)", t) else None
+        return None, v
+    m = re.search(r"([\d.]+)\s*%", t)
+    if m:
+        return _f(m.group(1)), None
+    # 无百分号的裸数字（极少见）也按费率处理，但仍然是百分数口径
+    v = _f(t)
+    return v, None
+
+
+def _fee_page(code: str) -> str:
+    """费率页 HTML（带缓存）。费率只在基金公司调整时变，缓存半小时足够。"""
+    ck = f"fee:{code}"
+    hit = _F10_CACHE.get(ck)
+    if hit and time.time() - hit[0] < _F10_TTL:
+        return hit[1]
+    url = FEE_URL.format(code=code)
+    r = sources._http_get(url, None, timeout=20,
+                          headers={"Referer": "https://fundf10.eastmoney.com/"})
+    if r.status_code != 200:
+        raise SourceError("eastmoney_f10", f"费率表 HTTP {r.status_code}")
+    text = r.text
+    if "jjfl" not in text:
+        raise SourceError("eastmoney_f10", "费率表返回里没有 jjfl 区块（疑似拦截页）")
+    _F10_CACHE[ck] = (time.time(), text)
+    return text
+
+
+def fee_ladder(code: str) -> dict:
+    """申购/赎回费率阶梯 + 按源方公式算出的示例。
+
+    「买 1 万到底扣多少」是这类页面唯一被真正用到的信息，所以要在这里算，
+    而不是丢一张表让用户自己乘 —— 自己乘就会用错公式（见上面的注释）。
+    """
+    text = _fee_page(code)
+
+    sections: dict[str, list[dict]] = {"subscribe": [], "purchase": [], "redeem": []}
+    names = {"认购费率": "subscribe", "申购费率": "purchase", "赎回费率": "redeem"}
+    hits = list(_FEE_SECTION.finditer(text))
+    for i, m in enumerate(hits):
+        key = names[m.group(1)]
+        end = hits[i + 1].start() if i + 1 < len(hits) else len(text)
+        block = text[m.end():end]
+        rows = []
+        for row in _FEE_ROW.finditer(block):
+            label, rate_cell = _strip(row.group(1)), row.group(2)
+            if not label or "%" not in rate_cell and "每笔" not in rate_cell:
+                continue
+            if key == "redeem":
+                lo, hi = _days_range(label)
+                rate, fixed = _rate(rate_cell)
+                rows.append({"label": label, "days_from": lo, "days_to": hi,
+                             "rate_pct": rate, "fixed": fixed,
+                             "discount_pct": None})
+            else:
+                lo, hi = _amount_range(label)
+                # 申购那格是「原价 | 优惠价」，认购与赎回只有一列
+                parts = rate_cell.split("|")
+                rate, fixed = _rate(parts[0])
+                disc = _rate(parts[1])[0] if len(parts) > 1 else None
+                rows.append({"label": label, "amount_from": lo, "amount_to": hi,
+                             "rate_pct": rate, "fixed": fixed,
+                             "discount_pct": disc})
+        sections[key] = rows
+
+    # 不分档的费率：源方（如 008764 这只 C 类/QDII）在「适用金额」那一格写
+    # 的就是 `---`，费率 0.00%。原样透出会让界面出现一行「--- | 0.00%」，
+    # 看着像解析失败；这里把它标成「不分档」，并让示例计算也能命中。
+    for key, lo_key, hi_key in (
+        ("subscribe", "amount_from", "amount_to"),
+        ("purchase", "amount_from", "amount_to"),
+        ("redeem", "days_from", "days_to"),
+    ):
+        for row in sections[key]:
+            if row["label"] in _PLACEHOLDER_LABEL and row.get(lo_key) is None and row.get(hi_key) is None:
+                row["label"] = "不分档"
+                row["flat"] = True
+
+    purchase = sections["purchase"]
+    redeem = sections["redeem"]
+    notes = [
+        "申购费按「金额 − 金额/(1+费率)」计，不是「金额 × 费率」",
+        "赎回费按持有份额先进先出计算持有天数",
+        "优惠费率为天天基金渠道口径，其他渠道以该渠道公告为准",
+    ]
+    if any(r.get("flat") for r in purchase):
+        notes.append("该基金申购费不分档，按单一费率计（源方未给金额区间）")
+    return {
+        "code": code,
+        "applicable": bool(purchase or redeem),
+        "reason": None if (purchase or redeem) else "该基金费率页未披露申购/赎回阶梯",
+        "purchase": purchase,
+        "subscribe": sections["subscribe"],
+        "redeem": redeem,
+        "examples": _fee_examples(purchase, redeem),
+        "source": "eastmoney_f10",
+        "notes": notes,
+    }
+
+
+def pick_tier(rows: list[dict], field_lo: str, field_hi: str, v: float) -> dict | None:
+    """在阶梯里找出 `v` 落在哪一档。区间缺失的档跳过，不猜。
+
+    例外是 `flat` 档（源方只写一行 `---` 的「不分档」费率）：它没有金额/天数
+    区间，但对任意取值都成立，所以直接命中。
+    """
+    for row in rows:
+        lo, hi = row.get(field_lo), row.get(field_hi)
+        if lo is None:
+            if row.get("flat"):
+                return row
+            continue
+        if v >= lo and (hi is None or v <= hi):
+            return row
+    return None
+
+
+def _fee_examples(purchase: list[dict], redeem: list[dict]) -> dict:
+    """两个最常被问到的数字：买 1 万扣多少、持 30 天赎多少。
+
+    用**优惠费率**（用户实际付的），同时把原费率一并给出 —— 只给优惠价会让人
+    以为产品本身降费了，其实那是渠道补贴。
+    """
+    out: dict[str, Any] = {}
+    amt = 10000.0
+    tier = pick_tier(purchase, "amount_from", "amount_to", amt)
+    if tier:
+        rate = tier.get("discount_pct") if tier.get("discount_pct") is not None \
+            else tier.get("rate_pct")
+        if tier.get("fixed") is not None:
+            fee = tier["fixed"]
+        elif rate is not None:
+            # 源方公式：前端申购费 = 金额 − 金额/(1+费率)
+            fee = amt - amt / (1 + rate / 100)
+        else:
+            fee = None
+        if fee is not None:
+            out["purchase_10000"] = {
+                "amount": amt, "fee": round(fee, 2),
+                "net": round(amt - fee, 2),
+                "rate_pct": rate, "source_rate_pct": tier.get("rate_pct"),
+            }
+    hold = 30.0
+    tier = pick_tier(redeem, "days_from", "days_to", hold)
+    if tier and tier.get("rate_pct") is not None:
+        out["redeem_30d"] = {
+            "days": hold, "rate_pct": tier["rate_pct"],
+            "fee_on_10000": round(amt * tier["rate_pct"] / 100, 2),
+        }
+    return out
+
+
+# --------------------------------------------------------------- 盘中测算
+#
+# 官方盘中估值已经取不到了：`fundgz.1234567.com.cn/js/{code}.js` 现在返回
+# 东财的「页面未找到」HTML，基金页上的「净值估算」整块也被源方注释掉了
+# （境内主动基金、指数基金、QDII 都是）。这不是本平台的取数缺陷，是源方停用。
+#
+# 所以这里给的是**另一件事**，名字也必须跟着改：按最近季报的前十大重仓股
+# 实时涨跌加权求和 ⇒ 「重仓股加权涨跌」。它有两个硬边界，必须写在界面上：
+#   1. 只覆盖前十大，未覆盖的净值部分按 0 变动计入（不放大、不外推）；
+#   2. 季报滞后：持仓可能已经调过，越靠近季末越准。
+# 把这两个边界写清楚，它就是一个有用的盘中锚；不写，它就是假的「估算净值」。
+
+
+def intraday_estimate(code: str) -> dict:
+    """场外基金：重仓股加权涨跌（不是官方估值）。"""
+    hd = holdings_detail(code)
+    stocks = hd.get("stocks") or []
+    if not stocks:
+        return {
+            "code": code, "applicable": False,
+            "reason": "该基金未披露股票持仓（债券/货币类基金无此项）",
+            "contributions": [], "est_change_pct": None, "coverage": None,
+            "source": "eastmoney_f10",
+        }
+
+    codes = [s["code"] for s in stocks
+             if s.get("a_share") and re.fullmatch(r"\d{6}", s.get("code") or "")]
+    quotes: dict[str, dict] = {}
+    quote_error = None
+    if codes:
+        try:
+            got = sources.fetch_quotes(codes)
+            quotes = {r["code"]: r for r in got.get("rows") or []}
+        except SourceError as e:
+            # 行情取不到不能静默当成「0 变动」——那会让估算恒等于 0，
+            # 看着像「今天没涨没跌」，是最危险的一种假数据。
+            quote_error = str(e)
+
+    if not codes:
+        # QDII：持仓是境外标的，A 股行情源没有报价。这是「不适用」，
+        # 不是「取不到」，也不该显示成 0% —— 越南/美股当天涨跌跟 A 股无关。
+        return {
+            "code": code, "applicable": False,
+            "reason": "重仓股均为境外标的，行情源不提供实时报价",
+            "report_date": hd.get("report_date"),
+            "contributions": [], "est_change_pct": None, "coverage": None,
+            "source": "eastmoney_f10",
+        }
+
+    contributions = []
+    covered_w = 0.0
+    weighted = 0.0
+    for s in stocks:
+        q = quotes.get(s["code"])
+        w = s.get("weight") or 0.0
+        chg = (q or {}).get("change_pct")
+        part = None if (chg is None or not w) else w * chg / 100
+        if part is not None:
+            covered_w += w
+            weighted += part
+        contributions.append({
+            "code": s["code"], "name": s.get("name"), "weight": w,
+            "change_pct": chg, "contribution": None if part is None else round(part, 6),
+            "price": (q or {}).get("price"),
+        })
+
+    contributions.sort(key=lambda c: abs(c["contribution"] or 0), reverse=True)
+    coverage = round(covered_w, 6) if covered_w else None
+    return {
+        "code": code, "applicable": True, "reason": None,
+        "report_date": hd.get("report_date"),
+        "holdings_coverage": hd.get("coverage"),
+        "coverage": coverage,
+        # 覆盖度决定这个数字能当多大的事：主动基金前十大常占 60%~75%，
+        # 沪深300ETF 只占 22%（300 只票前十里装不下），后者基本没有参考价值。
+        # 分档写在数据里，界面才能给出「仅作方向参考」而不是把它当净值估算。
+        "confidence": ("high" if (coverage or 0) >= 0.50
+                       else "medium" if (coverage or 0) >= 0.30
+                       else "low"),
+        # 估算涨跌用**百分数**（1.23 = +1.23%）：与 sources 的 change_pct 同口径，
+        # 前端 pct() 直接吃，不必再乘 100。
+        "est_change_pct": round(weighted * 100, 4) if covered_w else None,
+        "contributions": contributions,
+        "missing": [c["code"] for c in contributions if c["change_pct"] is None],
+        "quote_error": quote_error,
+        "source": "eastmoney_f10+quotes",
+        "notes": [
+            "按最近季报前十大重仓股实时涨跌加权，不是官方净值估算",
+            "未覆盖的净值部分按 0 变动计入，不做外推",
+            "季报持仓有时滞，调仓后偏差会变大",
+        ],
     }

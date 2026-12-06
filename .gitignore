@@ -18,3 +18,8 @@ app-icon.png
 # 验收截图/中间产物
 .shots/
 *.teeth-bak
+.cdp-profile/
+.cdp-chrome.log
+.cdp-manual.log
+.ui-smoke.out
+.shot-app.png

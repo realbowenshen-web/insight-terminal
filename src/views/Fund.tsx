@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  api, type CompareResult, type DcaResult, type FundDetail, type RankRow,
-  type Screen4433,
+  api, type CompareResult, type DcaResult, type FeeLadder, type FundDetail,
+  type FundEstimate, type IndustryAllocation, type RankRow, type Screen4433,
 } from "../api";
 import { LineChart, MultiLineChart } from "../components/Charts";
 import {
@@ -536,6 +536,40 @@ export function FundView({
   const [detErr, setDetErr] = useState<string | null>(null);
   const [loadingDet, setLoadingDet] = useState(false);
   const [compareKeys, setCompareKeys] = useState<string[]>([]);
+  const [industry, setIndustry] = useState<IndustryAllocation | null>(null);
+  const [indErr, setIndErr] = useState<string | null>(null);
+  const [fees, setFees] = useState<FeeLadder | null>(null);
+  const [feeErr, setFeeErr] = useState<string | null>(null);
+  const [est, setEst] = useState<FundEstimate | null>(null);
+  const [estErr, setEstErr] = useState<string | null>(null);
+
+  // 三块附件各自取、各自容错：行业配置 / 费率表 / 盘中测算分别来自三个
+  // F10 端点，其中一个被限流（东财偶发 514）不该让另外两块跟着消失。
+  useEffect(() => {
+    if (!fundKey) {
+      setIndustry(null); setFees(null); setEst(null);
+      return;
+    }
+    let alive = true;
+    setIndustry(null); setIndErr(null);
+    setFees(null); setFeeErr(null);
+    setEst(null); setEstErr(null);
+    const run = <T,>(fn: () => Promise<T>, set: (v: T) => void,
+                     setErr: (v: string | null) => void) => {
+      void (async () => {
+        try {
+          const v = await fn();
+          if (alive) set(v);
+        } catch (e) {
+          if (alive) setErr(e instanceof Error ? e.message : String(e));
+        }
+      })();
+    };
+    run(() => api.fundIndustry(fundKey), setIndustry, setIndErr);
+    run(() => api.fundFees(fundKey), setFees, setFeeErr);
+    run(() => api.fundEstimate(fundKey), setEst, setEstErr);
+    return () => { alive = false; };
+  }, [fundKey]);
 
   const loadDetail = useCallback(async () => {
     if (!fundKey) { setDetail(null); return; }
@@ -669,6 +703,65 @@ export function FundView({
               <LineChart points={points} height={230} fmtY={(v) => v.toFixed(3)} />
             </Panel>
 
+            {est?.applicable ? (
+              <Panel title="重仓股盘中测算" className="span-6"
+                extra={<Badge tone={est.confidence === "low" ? "warn" : "info"}>
+                  {est.confidence === "high" ? "覆盖充分"
+                    : est.confidence === "medium" ? "覆盖中等" : "仅作方向参考"}
+                </Badge>}>
+                <div className="row between">
+                  <div>
+                    <div className="mini-label">前十大重仓加权涨跌</div>
+                    <div className={`v num ${(est.est_change_pct ?? 0) >= 0 ? "up" : "down"}`}>
+                      {est.est_change_pct === null ? "—" : pct(est.est_change_pct)}
+                    </div>
+                  </div>
+                  <div className="tiny muted" style={{ textAlign: "right" }}>
+                    覆盖净值 {est.coverage === null ? "—" : pctPlain(est.coverage * 100)}<br />
+                    季报 {est.report_date ?? "—"}
+                  </div>
+                </div>
+                {est.contributions.length ? (
+                  <table className="tbl metric-tbl" style={{ marginTop: 8 }}>
+                    <thead>
+                      <tr><th>股票</th><th>占净值</th><th>今日</th><th>贡献</th></tr>
+                    </thead>
+                    <tbody>
+                      {est.contributions.slice(0, 6).map((c) => (
+                        <tr key={c.code}>
+                          <td><div className="cell-name">{c.name}</div>
+                            <div className="cell-code">{c.code}</div></td>
+                          <td className="num muted">
+                            {c.weight === null ? "—" : pctPlain(c.weight * 100)}
+                          </td>
+                          <td><Chg value={c.change_pct} /></td>
+                          <td className="num muted">
+                            {c.contribution === null ? "—"
+                              : pctPlain(c.contribution * 100, 2)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                ) : null}
+                <div className="tiny muted mt8">
+                  {est.missing?.length
+                    ? `${est.missing.length} 只未取到报价，未计入加权。`
+                    : null}
+                  官方盘中估值已被源方停用，这里是按最近季报前十大重仓测算：
+                  未覆盖的净值部分按 0 变动计入，不做外推；季报持仓有时滞。
+                </div>
+              </Panel>
+            ) : est ? (
+              <Panel title="重仓股盘中测算" className="span-6">
+                <Empty>{est.reason ?? "该基金没有可测算的持仓"}</Empty>
+              </Panel>
+            ) : estErr ? (
+              <Panel title="重仓股盘中测算" className="span-6">
+                <div className="note-bar">测算取数失败：{estErr}</div>
+              </Panel>
+            ) : null}
+
             {grandSeries.length ? (
               <Panel title="业绩对比" className="span-6"
                 extra={<span className="muted tiny">起点归一，近半年</span>}>
@@ -774,8 +867,12 @@ export function FundView({
                   <thead><tr><th>#</th><th>股票</th><th>占净值</th><th>持仓市值(万)</th></tr></thead>
                   <tbody>
                     {hd.stocks.map((s) => (
-                      <tr key={s.code} className="clickable"
-                        onClick={() => onPick(`${s.code.startsWith("6") ? "sh" : "sz"}${s.code}`)}>
+                      <tr key={s.code} className={s.a_share === false ? undefined : "clickable"}
+                        onClick={() => {
+                          // QDII 的持仓是境外标的：点进 A 股详情页只会得到一页空白
+                          if (s.a_share === false) return;
+                          onPick(`${s.code.startsWith("6") ? "sh" : "sz"}${s.code}`);
+                        }}>
                         <td className="num muted">{s.rank}</td>
                         <td>
                           <div className="cell-name">{s.name}</div>
@@ -808,6 +905,64 @@ export function FundView({
                     </button>
                   ))}
                 </div>
+              </Panel>
+            ) : null}
+
+            {industry?.applicable && industry.latest ? (
+              <Panel title="行业配置" className="span-6"
+                extra={<span className="muted tiny">
+                  {industry.latest.period ?? "—"} · 占净值 {pctPlain(industry.latest.stock_weight * 100)}
+                </span>}>
+                <table className="tbl metric-tbl">
+                  <thead>
+                    <tr>
+                      <th>行业</th><th>占净值</th>
+                      {industry.latest.has_peer ? <th>同类平均</th> : null}
+                      {industry.latest.has_peer ? <th>较上期</th> : null}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {industry.latest.items.slice(0, 8).map((it) => (
+                      <tr key={it.name}>
+                        <td>{it.name}</td>
+                        <td className="num">
+                          {it.weight === null ? "—" : pctPlain(it.weight * 100, 2)}
+                        </td>
+                        {industry.latest!.has_peer ? (
+                          <td className="num muted">
+                            {it.peer_weight === null ? "—" : pctPlain(it.peer_weight * 100, 2)}
+                          </td>
+                        ) : null}
+                        {industry.latest!.has_peer ? (
+                          <td className="num">
+                            {it.change_pp === null ? "—" : (
+                              <span className={it.change_pp >= 0 ? "up" : "down"}
+                                style={{ fontSize: 12 }}>
+                                {it.change_pp >= 0 ? "+" : ""}{it.change_pp.toFixed(2)}pp
+                              </span>
+                            )}
+                          </td>
+                        ) : null}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <div className="tiny muted mt8">
+                  前三大 {industry.concentration?.top3 === null
+                    ? "—" : pctPlain((industry.concentration?.top3 ?? 0) * 100)}
+                  {industry.concentration?.single_industry_dominant
+                    ? ` · 单一行业已占 ${pctPlain((industry.concentration?.top1 ?? 0) * 100)}，属押注单一赛道`
+                    : " · 行业相对分散"}
+                  。「较上期」是百分点差，不是收益率。
+                </div>
+              </Panel>
+            ) : industry && !industry.applicable ? (
+              <Panel title="行业配置" className="span-6">
+                <Empty>{industry.reason ?? "该基金不披露行业配置"}</Empty>
+              </Panel>
+            ) : indErr ? (
+              <Panel title="行业配置" className="span-6">
+                <div className="note-bar">行业配置取数失败：{indErr}</div>
               </Panel>
             ) : null}
 
@@ -918,7 +1073,8 @@ export function FundView({
               </Panel>
             ) : null}
 
-            <Panel title="费率与交易" className="span-6">
+            <Panel title="费率与交易" className="span-6"
+              extra={fees?.applicable ? <span className="muted tiny">逐档费率</span> : null}>
               <div className="mini-grid" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
                 <Stat label="原申购费" value={detail.fees?.source_rate === null || detail.fees?.source_rate === undefined
                   ? "—" : pctPlain(detail.fees.source_rate)} />
@@ -932,6 +1088,71 @@ export function FundView({
                   场内行情：{fmt(detail.quote.price, 3)}（{pct(detail.quote.change_pct)}）·
                   成交额 {money(detail.quote.amount)}
                 </div>
+              ) : null}
+
+              {fees?.applicable ? (
+                <>
+                  {fees.examples?.purchase_10000 || fees.examples?.redeem_30d ? (
+                    <div className="note-bar mt8" style={{ lineHeight: 1.7 }}>
+                      {fees.examples?.purchase_10000 ? (
+                        <>
+                          买 <b>1 万元</b>：申购费 <b>{money(fees.examples.purchase_10000.fee)}</b>
+                          （优惠 {pctPlain(fees.examples.purchase_10000.rate_pct ?? 0)}，
+                          原 {pctPlain(fees.examples.purchase_10000.source_rate_pct ?? 0)}），
+                          实际到账 <b>{money(fees.examples.purchase_10000.net)}</b>。
+                        </>
+                      ) : null}
+                      {fees.examples?.redeem_30d ? (
+                        <> 持有 30 天赎回：费率 {pctPlain(fees.examples.redeem_30d.rate_pct)}，
+                          1 万元约 {money(fees.examples.redeem_30d.fee_on_10000)}。</>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {fees.purchase.length ? (
+                    <table className="tbl metric-tbl" style={{ marginTop: 8 }}>
+                      <thead><tr><th>申购金额</th><th>原费率</th><th>优惠费率</th></tr></thead>
+                      <tbody>
+                        {fees.purchase.map((r) => (
+                          <tr key={r.label}>
+                            <td>{r.label}</td>
+                            <td className="num muted">
+                              {r.fixed !== null ? `每笔 ${money(r.fixed)}`
+                                : r.rate_pct === null ? "—" : pctPlain(r.rate_pct)}
+                            </td>
+                            <td className="num">
+                              {r.discount_pct === null ? "—" : pctPlain(r.discount_pct)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  ) : null}
+
+                  {fees.redeem.length ? (
+                    <table className="tbl metric-tbl" style={{ marginTop: 8 }}>
+                      <thead><tr><th>持有期限</th><th>赎回费率</th></tr></thead>
+                      <tbody>
+                        {fees.redeem.map((r) => (
+                          <tr key={r.label}>
+                            <td>{r.label}</td>
+                            <td className="num">
+                              {r.rate_pct === null ? "—" : pctPlain(r.rate_pct)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  ) : null}
+                  <div className="tiny muted mt8">
+                    申购费按「金额 − 金额/(1+费率)」计，不是「金额 × 费率」；
+                    赎回按先进先出算持有天数。
+                  </div>
+                </>
+              ) : fees ? (
+                <div className="tiny muted mt8">{fees.reason ?? "该基金未披露逐档费率"}</div>
+              ) : feeErr ? (
+                <div className="tiny muted mt8">费率表取数失败：{feeErr}</div>
               ) : null}
             </Panel>
           </>

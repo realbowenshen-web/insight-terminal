@@ -494,14 +494,137 @@ export interface PeerRank {
   series: { date: string; rank: number; total: number }[];
 }
 
-/** 持仓权重（季报口径）。`coverage` 是前十只占净值比，不足 100% 是正常的。 */
+/** 持仓权重（季报口径）。`coverage` 是前十只占净值比，不足 100% 是正常的。
+ *  `a_share=false` 表示境外标的（QDII）：不能点进 A 股详情页，也没有实时报价。 */
 export interface HoldingsDetail {
   report_date: string | null;
   stocks: { rank: number; code: string; name: string; weight: number | null;
-    shares: number | null; value: number | null }[];
+    shares: number | null; value: number | null; a_share?: boolean }[];
   bonds: { rank: number; code: string; name: string; weight: number | null }[];
   coverage: number | null;
   source: string | null;
+}
+
+/** 行业配置（穿透到行业）。`weight` 是小数，`change_pp` 是百分点差。 */
+export interface IndustryItem {
+  name: string; weight: number | null;
+  /** 同类基金该行业的平均占比。QDII 源方不提供。 */
+  peer_weight: number | null;
+  /** 较上期变动，单位是百分点（+31.59 即多配 31.59pp），不是收益率。 */
+  change_pp: number | null;
+  value_wan: number | null;
+}
+export interface IndustryQuarter {
+  period: string | null; quarter: string | null;
+  items: IndustryItem[]; stock_weight: number; has_peer: boolean;
+}
+export interface IndustryAllocation {
+  applicable: boolean; reason: string | null; name?: string | null;
+  quarters: IndustryQuarter[]; latest: IndustryQuarter | null;
+  concentration: { top1: number | null; top3: number | null;
+    top5: number | null; single_industry_dominant: boolean } | null;
+  source: string; notes?: string[];
+}
+
+/** 费率阶梯。`fixed` 与 `rate_pct` 互斥：1000 万以上是「每笔 1000 元」。 */
+export interface FeeTier {
+  label: string;
+  amount_from?: number | null; amount_to?: number | null;
+  days_from?: number | null; days_to?: number | null;
+  rate_pct: number | null; discount_pct: number | null; fixed: number | null;
+}
+export interface FeeLadder {
+  applicable: boolean; reason: string | null;
+  purchase: FeeTier[]; subscribe: FeeTier[]; redeem: FeeTier[];
+  examples: {
+    purchase_10000?: { amount: number; fee: number; net: number;
+      rate_pct: number | null; source_rate_pct: number | null };
+    redeem_30d?: { days: number; rate_pct: number; fee_on_10000: number };
+  };
+  source: string; notes?: string[];
+}
+
+/** 场外基金的「重仓股加权涨跌」。**不是**官方净值估算。 */
+export interface FundEstimate {
+  applicable: boolean; reason: string | null;
+  report_date?: string | null;
+  holdings_coverage?: number | null;
+  coverage: number | null;
+  est_change_pct: number | null;
+  confidence?: "high" | "medium" | "low";
+  contributions: { code: string; name: string; weight: number | null;
+    change_pct: number | null; contribution: number | null;
+    price: number | null }[];
+  missing?: string[];
+  quote_error?: string | null;
+  notes?: string[];
+  source: string;
+}
+
+/** 业绩预告：区间估计，不是已实现利润。 */
+export interface ForecastRow {
+  period: string | null; notice_date: string | null;
+  type: string | null; bad: boolean; subject: string | null;
+  amount_lower: number | null; amount_upper: number | null;
+  yoy_lower_pct: number | null; yoy_upper_pct: number | null;
+  prev_year: number | null;
+  content: string | null; reason: string | null;
+  is_latest: boolean;
+  /** 同一报告期已有快报 ⇒ 预告已被实际值兑现。 */
+  express_available?: boolean;
+}
+/** 业绩快报：已披露、未审计的实际值。 */
+export interface ExpressRow {
+  period: string | null; notice_date: string | null;
+  revenue: number | null; revenue_yoy_pct: number | null;
+  net_profit: number | null; net_profit_yoy_pct: number | null;
+  eps: number | null; bps: number | null; roe_pct: number | null;
+  q_revenue_yoy_pct: number | null; q_profit_yoy_pct: number | null;
+}
+export interface PerformanceForecast {
+  applicable: boolean; reason: string | null;
+  forecasts: ForecastRow[]; expresses: ExpressRow[];
+  latest_forecast: ForecastRow | null; latest_express: ExpressRow | null;
+  source: string; errors: string[]; notes?: string[];
+}
+
+/** 个股两融。金额单位元，`fin_balance_pct_cap` 是百分数。 */
+export interface MarginRow {
+  date: string; close: number | null; change_pct: number | null;
+  fin_balance: number | null; fin_buy: number | null; fin_repay: number | null;
+  fin_net: number | null; fin_net_3d: number | null; fin_net_5d: number | null;
+  fin_net_10d: number | null;
+  short_volume: number | null; short_balance: number | null;
+  short_net_volume: number | null; total_balance: number | null;
+  fin_balance_pct_cap: number | null; float_cap: number | null;
+}
+export interface MarginData {
+  applicable: boolean; reason: string | null;
+  rows: MarginRow[]; latest: MarginRow | null;
+  trend: {
+    window: number; from: string; to: string;
+    fin_balance_change: number | null; fin_balance_change_pct: number | null;
+    fin_net_sum: number | null;
+    net_positive_days: number | null; net_negative_days: number | null;
+    streak: number | null;
+  } | null;
+  requested: number; returned: number; source: string; notes?: string[];
+}
+
+/** 财报异常信号。`level`：红/黄/正常/不适用。 */
+export interface QualityFlag {
+  key: string; name: string;
+  level: "red" | "amber" | "ok" | "na";
+  text: string; value: number | null; basis: string | null;
+}
+export interface QualityReport {
+  applicable: boolean; reason: string | null;
+  period?: string | null; period_label?: string | null;
+  year_ago_period?: string | null;
+  flags: QualityFlag[];
+  counts: { red: number; amber: number; ok: number; na: number } | null;
+  score?: number; summary: string | null;
+  source?: string; degraded?: boolean; notes?: string[];
 }
 
 export interface DividendRow {
@@ -963,6 +1086,18 @@ export const api = {
     req<Financials>(`/api/stock/${encodeURIComponent(symbol)}/financials` +
       qs({ periods })),
 
+  /** 业绩预告 + 快报。两块各自容错，`errors` 里写明哪块没取到。 */
+  forecast: (symbol: string) =>
+    req<PerformanceForecast>(`/api/stock/${encodeURIComponent(symbol)}/forecast`),
+
+  /** 个股两融。非两融标的返回 `applicable=false`，不是错误。 */
+  margin: (symbol: string, days = 20) =>
+    req<MarginData>(`/api/stock/${encodeURIComponent(symbol)}/margin` + qs({ days })),
+
+  /** 财报异常信号。名字就是边界：异常组合 ≠ 造假认定。 */
+  quality: (symbol: string) =>
+    req<QualityReport>(`/api/stock/${encodeURIComponent(symbol)}/quality`),
+
   backtest: (body: Record<string, unknown>) =>
     req<BacktestResult>("/api/backtest", {
       method: "POST", body: JSON.stringify(body),
@@ -1008,6 +1143,19 @@ export const api = {
     }),
 
   fund: (key: string) => req<FundDetail>(`/api/fund/${encodeURIComponent(key)}`),
+
+  /** 基金行业配置（穿透）。债券基金返回 `applicable=false`。 */
+  fundIndustry: (key: string, quarters = 4) =>
+    req<IndustryAllocation>(`/api/fund/${encodeURIComponent(key)}/industry` +
+      qs({ quarters })),
+
+  /** 申购/赎回费率阶梯 + 「买 1 万扣多少」。 */
+  fundFees: (key: string) =>
+    req<FeeLadder>(`/api/fund/${encodeURIComponent(key)}/fees`),
+
+  /** 重仓股加权涨跌。**不是**官方净值估算，覆盖度与边界都在返回里。 */
+  fundEstimate: (key: string) =>
+    req<FundEstimate>(`/api/fund/${encodeURIComponent(key)}/estimate`),
 
   fundRank: (fundType = "all", sort = "1nzf", order = "desc", page = 1, size = 50) =>
     req<{ fund_type: string; rows: RankRow[]; page: number; returned: number; as_of: string }>(

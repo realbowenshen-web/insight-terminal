@@ -390,3 +390,215 @@ def test_manager_size_returns_none_not_zero():
     assert funds._manager_size("") == (None, None, None)
     assert funds._manager_size("abc")[0] is None
     assert funds._manager_size(123)[0] is None
+
+
+# ------------------------------------------------------------ 行业配置（穿透）
+
+def _hypz_body(quarters):
+    return {"Data": {"ShortName": "某基金", "QuarterInfos": quarters}}
+
+
+def test_industry_weights_are_decimals_and_change_is_pp(monkeypatch):
+    """占净值比例存小数（与持仓面板同口径），环比变动是百分点差。"""
+    monkeypatch.setattr(funds, "_hypz_raw", lambda code: _hypz_body([
+        {"Quarter": "3", "JZRQ": "2026-09-30", "HYPZInfo": [
+            {"HYMC": "制造业", "ZJZBL": "88.4", "SAMMVPCTNV": 56.81, "PCTCP": 31.59},
+            {"HYMC": "采矿业", "ZJZBL": "0.0", "SAMMVPCTNV": 5.84, "PCTCP": -5.84},
+        ]},
+        {"Quarter": "2", "JZRQ": "2026-06-30", "HYPZInfo": [
+            {"HYMC": "制造业", "ZJZBL": "56.8", "SAMMVPCTNV": 55.0, "PCTCP": 1.0},
+        ]},
+    ]))
+    out = funds.industry_allocation("110022")
+    assert out["applicable"] is True
+    latest = out["latest"]
+    assert latest["period"] == "2026-09-30"
+    top = latest["items"][0]
+    assert top["weight"] == pytest.approx(0.884)
+    assert top["change_pp"] == pytest.approx(31.59)
+    assert latest["stock_weight"] == pytest.approx(0.884)
+    assert out["concentration"]["single_industry_dominant"] is True
+    assert len(out["quarters"]) == 2
+
+
+def test_qdii_has_no_peer_or_change(monkeypatch):
+    """QDII 的行业用 GICS 口径，源里没有同类均值与环比 —— 留 None，不补 0。"""
+    monkeypatch.setattr(funds, "_hypz_raw", lambda code: _hypz_body([
+        {"Quarter": "3", "JZRQ": "2026-09-30", "HYPZInfo": [
+            {"HYMC": "金融", "ZJZBL": "42.1", "SAMMVPCTNV": None, "PCTCP": None},
+        ]},
+    ]))
+    out = funds.industry_allocation("008764")
+    assert out["latest"]["has_peer"] is False
+    assert out["latest"]["items"][0]["peer_weight"] is None
+    assert any("同类平均" in n for n in out["notes"])
+
+
+def test_bond_fund_industry_is_not_applicable(monkeypatch):
+    """债券基金不披露行业配置：这是「不适用」，不是空表。"""
+    monkeypatch.setattr(funds, "_hypz_raw", lambda code: _hypz_body([]))
+    out = funds.industry_allocation("000032")
+    assert out["applicable"] is False
+    assert "不披露行业配置" in out["reason"]
+
+
+# ------------------------------------------------------------ 费率阶梯
+
+def test_amount_range_parses_chinese_tiers():
+    assert funds._amount_range("小于100万元") == (0.0, 1000000.0)
+    assert funds._amount_range("大于等于100万元，小于500万元") == (1000000.0, 5000000.0)
+    assert funds._amount_range("大于等于1000万元") == (10000000.0, None)
+
+
+def test_days_range_parses_chinese_tiers():
+    assert funds._days_range("小于等于6天") == (0.0, 6.0)
+    assert funds._days_range("大于等于7天，小于等于364天") == (7.0, 364.0)
+    assert funds._days_range("大于等于730天") == (730.0, None)
+
+
+def test_fixed_fee_tier_is_not_a_percentage():
+    """「每笔1000元」是固定费，当成 1000% 会算出一笔十亿的申购费。"""
+    assert funds._rate("每笔1000元") == (None, 1000.0)
+    assert funds._rate("1.50%") == (1.5, None)
+
+
+def test_purchase_fee_uses_source_formula_not_multiplication():
+    """🔴 源方公式是「金额 − 金额/(1+费率)」，不是「金额 × 费率」。
+
+    买 1 万、优惠费率 0.15%：乘法得 15.00，正确是 14.98。
+    差 2 分钱无所谓，但对账时会永远差一点点。
+    """
+    purchase = [{"label": "小于100万元", "amount_from": 0.0, "amount_to": 1000000.0,
+                 "rate_pct": 1.5, "discount_pct": 0.15, "fixed": None}]
+    ex = funds._fee_examples(purchase, [])
+    assert ex["purchase_10000"]["fee"] == pytest.approx(14.98, abs=0.005)
+    assert ex["purchase_10000"]["net"] == pytest.approx(9985.02, abs=0.005)
+    assert ex["purchase_10000"]["rate_pct"] == pytest.approx(0.15)
+    assert ex["purchase_10000"]["source_rate_pct"] == pytest.approx(1.5)
+
+
+def test_redeem_tier_by_holding_days():
+    redeem = [{"label": "小于等于6天", "days_from": 0.0, "days_to": 6.0,
+               "rate_pct": 1.5},
+              {"label": "大于等于7天，小于等于364天", "days_from": 7.0, "days_to": 364.0,
+               "rate_pct": 0.5},
+              {"label": "大于等于730天", "days_from": 730.0, "days_to": None,
+               "rate_pct": 0.0}]
+    assert funds.pick_tier(redeem, "days_from", "days_to", 3)["rate_pct"] == 1.5
+    assert funds.pick_tier(redeem, "days_from", "days_to", 30)["rate_pct"] == 0.5
+    assert funds.pick_tier(redeem, "days_from", "days_to", 900)["rate_pct"] == 0.0
+
+
+def test_fee_page_parses_three_sections(monkeypatch):
+    html = (
+        '<label class="left">认购费率</label><table><tr><td>小于100万元</td><td>1.30%</td></tr></table>'
+        '<label class="left">申购费率</label><div class="sgyh"></div><table>'
+        "<tr><td>小于100万元</td><td><strike>1.50%</strike>&nbsp;|&nbsp;0.15%</td></tr>"
+        "<tr><td>大于等于1000万元</td><td>每笔1000元</td></tr></table>"
+        '<label class="left">赎回费率<a name="shfl"></a></label><table>'
+        "<tr><td>小于等于6天</td><td>1.50%</td></tr></table>"
+    )
+    monkeypatch.setattr(funds, "_fee_page", lambda code: html)
+    out = funds.fee_ladder("110022")
+    assert out["applicable"] is True
+    assert len(out["subscribe"]) == 1
+    assert out["purchase"][0]["discount_pct"] == pytest.approx(0.15)
+    assert out["purchase"][1]["fixed"] == pytest.approx(1000.0)
+    # 赎回那段带 <a name="shfl">，段标题切错就会把赎回行混进申购
+    assert out["redeem"][0]["rate_pct"] == pytest.approx(1.5)
+    assert out["redeem"][0]["days_to"] == pytest.approx(6.0)
+
+
+def test_flat_fee_row_is_not_a_placeholder(monkeypatch):
+    """不分档的费率：源方「适用金额」那格写的就是 `---`，费率 0.00%（008764 实测）。
+
+    原样透出会在界面上出现一行「--- | 0.00%」，看着像解析失败；而示例计算
+    又因为区间为 None 被跳过，用户看不到「买 1 万扣多少」。
+    """
+    html = (
+        '<label class="left">申购费率</label><table>'
+        "<tr><td>---</td><td>0.00%</td></tr></table>"
+        '<label class="left">赎回费率<a name="shfl"></a></label><table>'
+        "<tr><td>小于7天</td><td>1.50%</td></tr></table>"
+    )
+    monkeypatch.setattr(funds, "_fee_page", lambda code: html)
+    out = funds.fee_ladder("008764")
+    assert out["purchase"][0]["label"] == "不分档"
+    assert out["purchase"][0]["flat"] is True
+    # 不分档也要能算出示例，否则「买 1 万扣多少」永远是空的
+    assert out["examples"]["purchase_10000"]["fee"] == pytest.approx(0.0)
+    assert any("不分档" in n for n in out["notes"])
+
+
+# ------------------------------------------------------------ 盘中测算
+
+def _hd(stocks):
+    return {"report_date": "2026-09-30", "stocks": stocks,
+            "coverage": sum(s["weight"] for s in stocks), "bonds": []}
+
+
+def test_weighted_change_and_coverage(monkeypatch):
+    """加权用的是「权重 × 涨跌」，覆盖度只算**取到报价**的那部分。"""
+    monkeypatch.setattr(funds, "holdings_detail", lambda code: _hd([
+        {"rank": 1, "code": "600519", "name": "茅台", "weight": 0.10, "a_share": True},
+        {"rank": 2, "code": "000333", "name": "美的", "weight": 0.06, "a_share": True},
+    ]))
+    monkeypatch.setattr(funds.sources, "fetch_quotes",
+                        lambda codes: {"rows": [{"code": "600519", "change_pct": 2.0,
+                                                 "price": 1500.0}], "missing": ["000333"]})
+    out = funds.intraday_estimate("110022")
+    # 0.10 × 2% = 0.2%
+    assert out["est_change_pct"] == pytest.approx(0.2, abs=1e-6)
+    assert out["coverage"] == pytest.approx(0.10)
+    assert out["missing"] == ["000333"]
+    assert out["confidence"] == "low"
+
+
+def test_quote_failure_does_not_become_zero(monkeypatch):
+    """行情全挂时估算必须是 None，不能是 0 —— 0 会被读成「今天没涨没跌」。"""
+    monkeypatch.setattr(funds, "holdings_detail", lambda code: _hd([
+        {"rank": 1, "code": "600519", "name": "茅台", "weight": 0.10, "a_share": True},
+    ]))
+
+    def boom(codes):
+        raise funds.SourceError("eastmoney", "RemoteDisconnected")
+
+    monkeypatch.setattr(funds.sources, "fetch_quotes", boom)
+    out = funds.intraday_estimate("110022")
+    assert out["est_change_pct"] is None
+    assert out["coverage"] is None
+    assert "RemoteDisconnected" in (out["quote_error"] or "")
+
+
+def test_overseas_holdings_are_not_applicable(monkeypatch):
+    monkeypatch.setattr(funds, "holdings_detail", lambda code: _hd([
+        {"rank": 1, "code": "VN000000VIC9", "name": "Vingroup",
+         "weight": 0.0846, "a_share": False},
+    ]))
+    out = funds.intraday_estimate("008764")
+    assert out["applicable"] is False
+    assert "境外" in out["reason"]
+
+
+def test_holdings_detail_parses_qdii_table(monkeypatch):
+    """QDII 的持仓是另一套表格（`<td class='toc'><span>`，代码是 ISIN）。
+
+    不认这套格式，QDII 基金的持仓面板会整块空白 —— 而它明明有数据。
+    """
+    toc = (
+        "<tr><td>1</td><td class='toc'><span data-texch=''>VN000000VIC9</span></td>"
+        "<td class='toc' style='line-height:18px'><span>Vingroup合股公司</span></td>"
+        "<td class='toc' ><span data-id='dqX'>--</span></td>"
+        "<td class='xglj'><span >股吧</span></td>"
+        "<td class='toc'>8.46%</td><td class='toc'>519.92</td>"
+        "<td class='toc'>30,733.34</td></tr>"
+    )
+    monkeypatch.setattr(funds, "_f10_html",
+                        lambda kind, code, extra="": "var apidata={content:\""
+                        + toc + "\",arryear:[]};")
+    d = funds.holdings_detail("008764")
+    assert len(d["stocks"]) == 1
+    row = d["stocks"][0]
+    assert row["code"] == "VN000000VIC9"
+    assert row["a_share"] is False
+    assert row["weight"] == pytest.approx(0.0846)

@@ -25,6 +25,7 @@ from . import fundamentals
 from . import funds
 from . import indicators as ind
 from . import journal
+from . import margin, quality
 from . import portfolio, regime, valuation
 from . import sources, timing
 from .backtest import BacktestConfig, Bar, Backtester, CostModel, RiskConfig
@@ -47,7 +48,7 @@ def _type_label(kind: str | None) -> str:
     return _TYPE_LABEL.get(kind or "", kind or "未知")
 
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 BJ = timezone(timedelta(hours=8))
 
 app = FastAPI(title="InsightTerminal", version=VERSION)
@@ -602,6 +603,43 @@ def get_financials(symbol: str, periods: int = Query(9, ge=1, le=20)):
             **fin, "as_of": _now_bj()}
 
 
+@app.get("/api/stock/{symbol}/forecast")
+def get_forecast(symbol: str):
+    """业绩预告 + 业绩快报。两块各自容错，`errors` 里如实列出哪块没取到。"""
+    code, market = _sym(symbol)
+    try:
+        out = fundamentals.performance_forecast(code, market)
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+    return {"symbol": code, "market": market, **out, "as_of": _now_bj()}
+
+
+@app.get("/api/stock/{symbol}/margin")
+def get_margin(symbol: str, days: int = Query(20, ge=5, le=60)):
+    """个股两融。非两融标的返回 `applicable=false`，不是 502。
+
+    这两件事必须分开：不适用是「这只票没有这个市场」，502 是「源挂了」。
+    混成一个错误码，用户在两融名单外的票上会一直点重试。
+    """
+    code, market = _sym(symbol)
+    try:
+        out = margin.stock_margin(code, market, days)
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+    return {"symbol": code, "market": market, **out, "as_of": _now_bj()}
+
+
+@app.get("/api/stock/{symbol}/quality")
+def get_quality(symbol: str):
+    """财报异常信号。名字就是结论的边界：异常组合 ≠ 造假认定。"""
+    code, market = _sym(symbol)
+    try:
+        out = quality.analyze(code, market)
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+    return {"symbol": code, "market": market, **out, "as_of": _now_bj()}
+
+
 # ============================ 选股 ============================
 
 @app.get("/api/strategies")
@@ -1125,6 +1163,64 @@ def fund_detail(key: str):
         raise HTTPException(400, str(e)) from None
     except SourceError as e:
         raise HTTPException(502, str(e)) from None
+
+
+def _fund_code(key: str) -> tuple[str, str]:
+    """基金 key → (code, market)。四只新端点共用，错误一律 400。
+
+    场内 ETF / LOF 也允许：它们的 F10 档案同样有行业配置与费率表，
+    只是「盘中测算」对场内基金没什么意义（场内自己有实时价格）。
+    不在这里按类别挡，交给各函数自己判「适用/不适用」。
+    """
+    try:
+        inst = sources.parse_instrument(key)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    if inst.kind not in (KIND_FUND_OTC, KIND_ETF, KIND_LOF):
+        raise HTTPException(400, f"{key} 不是基金（类别 {_type_label(inst.kind)}）")
+    return inst.code, inst.market
+
+
+@app.get("/api/fund/{key}/industry")
+def fund_industry(key: str, quarters: int = Query(4, ge=1, le=8)):
+    """基金行业配置（穿透到行业）+ 集中度。
+
+    债券基金没有这项：返回 `applicable=false` 与原因，不是空表 ——
+    空表在界面上长得跟「这只基金一个行业都没配」一模一样。
+    """
+    code, market = _fund_code(key)
+    try:
+        out = funds.industry_allocation(code, quarters)
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+    return {"key": key, "code": code, "market": market, **out, "as_of": _now_bj()}
+
+
+@app.get("/api/fund/{key}/fees")
+def fund_fees(key: str):
+    """申购/赎回费率阶梯 + 「买 1 万扣多少」示例。"""
+    code, market = _fund_code(key)
+    try:
+        out = funds.fee_ladder(code)
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+    return {"key": key, "code": code, "market": market, **out, "as_of": _now_bj()}
+
+
+@app.get("/api/fund/{key}/estimate")
+def fund_estimate(key: str):
+    """场外基金的「重仓股加权涨跌」——**不是**官方净值估算。
+
+    官方盘中估值已被源方停用（`fundgz` 端点返回 404 页面、基金页的估算块
+    被整段注释），所以这里算的是另一件事，字段名也照实叫 `est_change_pct`，
+    并在 notes 里写清覆盖度与两个边界。
+    """
+    code, market = _fund_code(key)
+    try:
+        out = funds.intraday_estimate(code)
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+    return {"key": key, "code": code, "market": market, **out, "as_of": _now_bj()}
 
 
 @app.get("/api/funds/rank")

@@ -200,6 +200,43 @@ def main() -> int:
     num_check("基金.申赎费率", fd, ["buy_sell.purchase.0", "buy_sell.shares.0",
                                    "fees.min_purchase"])
 
+    # 基金穿透三块：行业配置 / 费率阶梯 / 重仓测算。
+    # 这三块是 v0.9.0 新接的，字段名一旦改，前端就是整屏「—」而不是报错。
+    ind = get("/api/fund/of110022/industry")
+    check("基金.行业配置", ind, ["applicable", "latest.period", "latest.items.0.name",
+                                 "latest.items.0.weight"])
+    num_check("基金.行业配置", ind, ["latest.items.0.weight", "latest.stock_weight",
+                                     "concentration.top3"])
+    if ind.get("applicable") and not ind.get("latest", {}).get("items"):
+        FAILS.append("基金.行业配置：applicable=true 但行业列表为空")
+    # 债券基金没有行业口径 —— 必须是不适用，不能是空表
+    bond_ind = get("/api/fund/of000032/industry")
+    if bond_ind.get("applicable") is not False:
+        FAILS.append("基金.行业配置：债券基金竟判为 applicable（应是不适用）")
+    else:
+        OKS.append("基金.行业配置（债券基金=不适用）")
+
+    fees = get("/api/fund/of110022/fees")
+    check("基金.费率阶梯", fees, ["applicable", "purchase.0.label", "purchase.0.rate_pct",
+                                  "redeem.0.label", "examples.purchase_10000.fee"])
+    num_check("基金.费率阶梯", fees, ["purchase.0.rate_pct", "redeem.0.rate_pct",
+                                      "examples.purchase_10000.fee"])
+    # 申购费必须是「金额 − 金额/(1+费率)」，不是「金额 × 费率」：
+    # 1 万 × 0.15% = 15.00，正确值 14.98。差 2 分钱，但对账会永远差一点。
+    ex = (fees.get("examples") or {}).get("purchase_10000") or {}
+    if ex and ex.get("rate_pct") is not None:
+        wrong = round(ex["amount"] * ex["rate_pct"] / 100, 2)
+        if abs((ex.get("fee") or 0) - wrong) < 1e-9:
+            FAILS.append(f"基金.费率阶梯：申购费用了乘法口径（{wrong}），源方公式应为"
+                         f" 金额−金额/(1+费率)")
+
+    est = get("/api/fund/of110022/estimate")
+    check("基金.盘中测算", est, ["applicable", "est_change_pct", "coverage",
+                                 "contributions.0.code"])
+    num_check("基金.盘中测算", est, ["est_change_pct", "coverage"])
+    if est.get("applicable") and not (0 <= (est.get("coverage") or 0) <= 1.000001):
+        FAILS.append(f"基金.盘中测算：coverage={est.get('coverage')} 不在 0~1（比例口径错）")
+
     rk = get("/api/funds/rank?fund_type=all&size=5")
     rows_check("基金排行", rk, ["code", "name", "nav", "fee_current", "score",
                                 "scale", "ret_1y"])
@@ -307,6 +344,49 @@ def main() -> int:
     _per = (fin.get("periods") or [{}])[0].get("period") or ""
     if _per and not _per.endswith(("-03-31", "-06-30", "-09-30", "-12-31")):
         FAILS.append(f"财报：报告期 {_per} 不是季度末")
+
+    # ---- 个股三维：业绩预告 / 两融 / 财报异常信号 ----
+    fc = get("/api/stock/sh600519/forecast")
+    check("预告", fc, ["applicable", "forecasts", "expresses", "errors",
+                       "notes"])
+    if fc.get("latest_forecast"):
+        f0 = fc["latest_forecast"]
+        check("预告.最新", f0, ["period", "type", "amount_lower", "yoy_lower_pct",
+                                "notice_date", "express_available"])
+        num_check("预告.最新", f0, ["amount_lower", "yoy_lower_pct"])
+        # 同比是百分数（15.44 即 +15.44%）—— 被乘 100 会变成 1544%
+        if f0.get("yoy_lower_pct") is not None and abs(f0["yoy_lower_pct"]) > 1000:
+            FAILS.append(f"预告：同比 {f0['yoy_lower_pct']} 像一个被乘了 100 的数")
+    else:
+        OKS.append("预告（该标的近期无预告，字段结构已验）")
+
+    mg_ = get("/api/stock/sh600519/margin?days=20")
+    check("两融", mg_, ["applicable", "latest.date", "latest.fin_balance",
+                        "latest.fin_balance_pct_cap", "trend.window",
+                        "trend.streak", "requested", "returned"])
+    num_check("两融", mg_, ["latest.fin_balance", "latest.fin_balance_pct_cap",
+                            "trend.fin_net_sum", "trend.streak"])
+    # 占流通市值是百分数：0.76 表示 0.76%，乘 100 会变成 76%
+    _cap = (mg_.get("latest") or {}).get("fin_balance_pct_cap")
+    if _cap is not None and _cap > 100:
+        FAILS.append(f"两融：占流通市值 {_cap} 超出百分数范围")
+    # 非两融标的必须是「不适用」，不是 502
+    mg_none = get("/api/stock/sh603999/margin")
+    if mg_none.get("applicable") is not False:
+        FAILS.append("两融：非两融标的竟判为 applicable")
+
+    qa = get("/api/stock/sh600519/quality")
+    check("财报信号", qa, ["applicable", "period", "flags", "counts", "summary",
+                           "notes"])
+    if qa.get("applicable"):
+        levels = {f.get("level") for f in qa.get("flags") or []}
+        if not levels <= {"red", "amber", "ok", "na"}:
+            FAILS.append(f"财报信号：出现未知等级 {levels}")
+        if len(qa.get("flags") or []) != 8:
+            FAILS.append(f"财报信号：判据条数 {len(qa.get('flags') or [])} ≠ 8")
+        # 每条判据都必须带依据文字，只给「异常」两个字的规则等于没给
+        if any(not f.get("text") for f in qa.get("flags") or []):
+            FAILS.append("财报信号：有判据没有依据文字")
 
     # 基金没有财报口径：必须明说「不适用」，不能回空数组冒充「没出过财报」
     fe = get("/api/stock/sh510300/financials")

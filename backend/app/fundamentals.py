@@ -65,6 +65,9 @@ PERIOD_KEYS = (
     "ocf_to_profit",             # 经营现金流 / 净利润（倍）
     "ocf_to_profit_basis",       # 上面那个数怎么来的：「源口径」或「每股推算」
     "profit_quality",            # 扣非 / 归母（倍），越接近 1 越好
+    "sales_cash_to_revenue",     # 销售收现 / 营业收入（倍），低于 1 说明收入没变成钱
+    "receivable_days",           # 应收账款周转天数（源方口径，与营收增速配对看）
+    "inventory_days",            # 存货周转天数
     "q_revenue_yoy_pct",         # 单季营收同比 %
     "q_profit_yoy_pct",          # 单季净利同比 %
 )
@@ -140,6 +143,11 @@ def _from_f10(r: dict) -> dict:
         "ocf_to_profit_basis": basis,
         "profit_quality": (round(deduct / profit, 4)
                            if deduct is not None and profit not in (None, 0) else None),
+        # 下面三个是「财报异常信号」的原料，只有 F10 端点有。降级源一律 None：
+        # 用 0 或缺省值顶上会让质量判据把「不知道」读成「正常」。
+        "sales_cash_to_revenue": _r4(r.get("XSJXLYYSR")),
+        "receivable_days": _r4(r.get("YSZKZZTS")),
+        "inventory_days": _r4(r.get("CHZZTS")),
         "q_revenue_yoy_pct": _r4(r.get("DJD_TOI_YOY")),
         "q_profit_yoy_pct": _r4(r.get("DJD_DPNP_YOY")),
     }
@@ -180,6 +188,11 @@ def _from_datacenter(r: dict) -> dict:
         "ocf_to_profit_basis": ("每股推算" if ocfps is not None
                                 and eps not in (None, 0) else None),
         "profit_quality": None,
+        # 降级源没有这三个字段。留 None 而不是 0：质量判据据此判「该口径不适用」，
+        # 补 0 会让「销售收现/营收 = 0」直接变成一条假红旗。
+        "sales_cash_to_revenue": None,
+        "receivable_days": None,
+        "inventory_days": None,
         "q_revenue_yoy_pct": None,
         "q_profit_yoy_pct": None,
     }
@@ -435,3 +448,117 @@ def attach(stock_rows: list[dict], perf: dict) -> int:
             for k in ATTACH_FIELDS:
                 r[k] = None
     return hit
+
+
+# --------------------------------------------------------------------------
+# 业绩预告 / 业绩快报
+# --------------------------------------------------------------------------
+#
+# 两条报表的口径**根本不同**，混成一张表就是误导：
+# - 预告（`RPT_PUBLIC_OP_NEWPREDICT`）是**区间估计**，可能只预告净利或只预告营收，
+#   还带一句变动原因；它回答「公司自己说这期大概赚多少」。
+# - 快报（`RPT_FCI_PERFORMANCEE`）是**已披露的实际值**（未经审计），
+#   有营收、净利、同比、EPS；它回答「公司已经报了，但还没审计」。
+# 预告的下限不是已实现利润，快报也不是审计后的年报 —— 两个"不是"都写在响应里。
+FORECAST_REPORT = "RPT_PUBLIC_OP_NEWPREDICT"
+EXPRESS_REPORT = "RPT_FCI_PERFORMANCEE"
+
+#: 预告类型里哪些是「坏消息」。界面据此上色，不用前端再写一份字典。
+BAD_FORECAST_TYPES = ("预减", "略减", "首亏", "续亏", "增亏")
+
+
+def _dc_rows(report: str, code: str, sort_col: str, size: int) -> list[dict]:
+    data = _get_json(PERF_URL, {
+        "reportName": report,
+        "columns": "ALL",
+        "filter": f'(SECURITY_CODE="{code}")',
+        "pageNumber": 1,
+        "pageSize": max(1, min(size, 50)),
+        "sortColumns": sort_col,
+        "sortTypes": -1,
+        "source": "WEB",
+        "client": "WEB",
+    }, "eastmoney_datacenter")
+    rows = ((data.get("result") or {}).get("data") or []) if isinstance(data, dict) else []
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def _forecast_row(r: dict) -> dict:
+    lo, hi = _num(r.get("PREDICT_AMT_LOWER")), _num(r.get("PREDICT_AMT_UPPER"))
+    return {
+        "period": _day(r.get("REPORT_DATE")),
+        "notice_date": _day(r.get("NOTICE_DATE")),
+        "type": r.get("PREDICT_TYPE"),
+        "bad": (r.get("PREDICT_TYPE") in BAD_FORECAST_TYPES),
+        "subject": r.get("PREDICT_FINANCE"),
+        "amount_lower": lo,
+        "amount_upper": hi,
+        # 同比变动幅度：源里就是百分数（15.44 即 +15.44%），不再乘 100。
+        "yoy_lower_pct": _r4(r.get("ADD_AMP_LOWER")),
+        "yoy_upper_pct": _r4(r.get("ADD_AMP_UPPER")),
+        "prev_year": _num(r.get("PREYEAR_SAME_PERIOD")),
+        "content": (r.get("PREDICT_CONTENT") or "").strip() or None,
+        "reason": (r.get("CHANGE_REASON_EXPLAIN") or "").strip() or None,
+        "is_latest": r.get("IS_LATEST") == "T",
+    }
+
+
+def _express_row(r: dict) -> dict:
+    return {
+        "period": _day(r.get("REPORT_DATE")),
+        "notice_date": _day(r.get("NOTICE_DATE")),
+        "revenue": _num(r.get("TOTAL_OPERATE_INCOME")),
+        "revenue_yoy_pct": _r4(r.get("YSTZ")),
+        "net_profit": _num(r.get("PARENT_NETPROFIT")),
+        "net_profit_yoy_pct": _r4(r.get("JLRTBZCL")),
+        "eps": _num(r.get("BASIC_EPS")),
+        "bps": _num(r.get("PARENT_BVPS")),
+        "roe_pct": _r4(r.get("WEIGHTAVG_ROE")),
+        "q_revenue_yoy_pct": _r4(r.get("DJDYSHZ")),
+        "q_profit_yoy_pct": _r4(r.get("DJDJLHZ")),
+    }
+
+
+def performance_forecast(code: str, market: str, limit: int = 8) -> dict:
+    """业绩预告 + 业绩快报。两块**各自容错**：一条挂了另一条照常给。"""
+    ok, why = applicable(code, market)
+    if not ok:
+        return {"code": code, "market": market, "applicable": False, "reason": why,
+                "forecasts": [], "expresses": [], "errors": []}
+
+    errors: list[str] = []
+    forecasts: list[dict] = []
+    expresses: list[dict] = []
+    try:
+        forecasts = [_forecast_row(r) for r in _dc_rows(FORECAST_REPORT, code,
+                                                       "NOTICE_DATE", limit)]
+    except SourceError as e:
+        errors.append(f"业绩预告：{e}")
+    try:
+        expresses = [_express_row(r) for r in _dc_rows(EXPRESS_REPORT, code,
+                                                      "REPORT_DATE", limit)]
+    except SourceError as e:
+        errors.append(f"业绩快报：{e}")
+    if errors and len(errors) == 2:
+        raise SourceError("all", "；".join(errors))
+
+    # 同一报告期既有预告又有快报 ⇒ 预告已经被实际值兑现，界面要标出来：
+    # 不标的话用户会以为那还是"未来"，而公司其实早就报了。
+    done = {e["period"] for e in expresses if e["period"]}
+    for f in forecasts:
+        f["express_available"] = f["period"] in done
+
+    return {
+        "code": code, "market": market, "applicable": True, "reason": None,
+        "forecasts": forecasts,
+        "expresses": expresses,
+        "latest_forecast": forecasts[0] if forecasts else None,
+        "latest_express": expresses[0] if expresses else None,
+        "source": "eastmoney_datacenter",
+        "errors": errors,
+        "notes": [
+            "预告是公司给出的区间估计，不是已实现利润",
+            "快报是已披露的未审计实际值，与审计后的年报可能有差异",
+            "报告期为年初至今累计",
+        ],
+    }

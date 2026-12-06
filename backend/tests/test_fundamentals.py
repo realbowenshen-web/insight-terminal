@@ -411,3 +411,78 @@ def test_scan_does_not_fetch_fundamentals_when_unused(monkeypatch):
     _stub_scan(monkeypatch, boom)
     r = scan(Filter(max_pe=30), confirm_patterns=False, max_candidates=5)
     assert r["cost_ms"]["fundamentals"] == 0
+
+
+# ------------------------------------------------------------ 业绩预告 / 快报
+
+_F_ROW = {
+    "REPORT_DATE": "2024-12-31 00:00:00", "NOTICE_DATE": "2025-01-03 00:00:00",
+    "PREDICT_TYPE": "略增", "PREDICT_FINANCE": "营业收入",
+    "PREDICT_AMT_LOWER": 173800000000.0, "PREDICT_AMT_UPPER": 173800000000.0,
+    "ADD_AMP_LOWER": 15.44, "ADD_AMP_UPPER": 15.44,
+    "PREYEAR_SAME_PERIOD": 147693604994.14,
+    "PREDICT_CONTENT": "预计2024年1-12月营业收入约:17,380,000万元",
+    "CHANGE_REASON_EXPLAIN": None, "IS_LATEST": "T",
+}
+
+_E_ROW = {
+    "REPORT_DATE": "2024-12-31 00:00:00", "NOTICE_DATE": "2025-02-28 00:00:00",
+    "TOTAL_OPERATE_INCOME": 174100000000.0, "YSTZ": 15.66,
+    "PARENT_NETPROFIT": 86200000000.0, "JLRTBZCL": 15.38,
+    "BASIC_EPS": 68.64, "PARENT_BVPS": 216.0, "WEIGHTAVG_ROE": 34.5,
+    "DJDYSHZ": 12.0, "DJDJLHZ": 11.0,
+}
+
+
+def test_forecast_keeps_percent_as_percent(monkeypatch):
+    """预告的同比是百分数（15.44 即 +15.44%），再乘 100 就成 1544%。"""
+    monkeypatch.setattr(fundamentals, "_dc_rows",
+                        lambda report, code, sort, size: [_F_ROW]
+                        if report == fundamentals.FORECAST_REPORT else [])
+    out = fundamentals.performance_forecast("600519", "sh")
+    f = out["latest_forecast"]
+    assert f["yoy_lower_pct"] == pytest.approx(15.44)
+    assert f["amount_lower"] == pytest.approx(173800000000.0)
+    assert f["bad"] is False
+    assert out["expresses"] == []
+
+
+def test_express_marks_forecast_as_realized(monkeypatch):
+    """同一报告期已有快报 ⇒ 预告已被兑现，`express_available` 必须为真。
+
+    不标的话用户会把三个月前的预告当成"即将发生"，而实际值早就公布了。
+    """
+    monkeypatch.setattr(fundamentals, "_dc_rows",
+                        lambda report, code, sort, size:
+                        [_F_ROW] if report == fundamentals.FORECAST_REPORT else [_E_ROW])
+    out = fundamentals.performance_forecast("600519", "sh")
+    assert out["latest_forecast"]["express_available"] is True
+    assert out["latest_express"]["net_profit"] == pytest.approx(86200000000.0)
+
+
+def test_one_side_failure_keeps_the_other(monkeypatch):
+    """快报端点挂了不能连累预告 —— 两块独立容错，错误如实回传。"""
+    def fake(report, code, sort, size):
+        if report == fundamentals.EXPRESS_REPORT:
+            raise fundamentals.SourceError("eastmoney_datacenter", "HTTP 502")
+        return [_F_ROW]
+
+    monkeypatch.setattr(fundamentals, "_dc_rows", fake)
+    out = fundamentals.performance_forecast("600519", "sh")
+    assert out["forecasts"] and out["expresses"] == []
+    assert any("业绩快报" in e for e in out["errors"])
+
+
+def test_both_sides_failing_is_an_error_not_an_empty_table(monkeypatch):
+    """两块都挂时不能回「没有预告也没有快报」—— 那是在编造事实。"""
+    def boom(*a, **k):
+        raise fundamentals.SourceError("eastmoney_datacenter", "HTTP 502")
+
+    monkeypatch.setattr(fundamentals, "_dc_rows", boom)
+    with pytest.raises(fundamentals.SourceError):
+        fundamentals.performance_forecast("600519", "sh")
+
+
+def test_bad_forecast_type_is_marked():
+    row = dict(_F_ROW, PREDICT_TYPE="首亏")
+    assert fundamentals._forecast_row(row)["bad"] is True
