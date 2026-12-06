@@ -154,3 +154,63 @@ def test_position_has_three_blocks():
     src = inspect.getsource(regime.position)
     for k in ("lights", "equity_bond", "style"):
         assert f'"{k}"' in src
+
+
+# --------------------------------------------------------------- 长历史日线兜底
+#
+# 风格轮动要十年以上的日线。2026-12-06 实测东财 push2his RemoteDisconnected、
+# 腾讯 ifzq HTTP 501 同时发生 —— 只挂腾讯时整块风格轮动空白，界面像功能没做。
+
+class _Resp:
+    def __init__(self, payload=None, text: str = "", status: int = 200):
+        self._payload = payload
+        self.text = text
+        self.content = text.encode("utf-8")
+        self.status_code = status
+
+    def json(self):
+        return self._payload
+
+
+def test_sohu_full_parses_descending_rows_to_ascending(monkeypatch):
+    body = ('[{"status":0,"hq":['
+            '["2026-12-04","2483.87","2354.09","-110.42","-4.48%"],'
+            '["2026-12-03","2464.46","2464.51","-1.0","-0.04%"],'
+            '["2026-12-02","x","bad","0","0%"]'
+            ']}]')
+    monkeypatch.setattr(regime.sources, "_http_get",
+                        lambda *a, **k: _Resp(text=body))
+    rows = regime._sohu_full("399006", "sz", "2010-01-01")
+    # 倒序报文必须被排成正序，坏行丢掉不补
+    assert [d for d, _ in rows] == ["2026-12-03", "2026-12-04"]
+    assert rows[-1][1] == pytest.approx(2354.09)
+
+
+def test_long_daily_falls_back_to_sohu_when_tencent_fails(monkeypatch):
+    def fake_tencent(*a, **k):
+        raise regime.RegimeError("腾讯日K HTTP 501")
+
+    calls = []
+
+    def fake_sohu(code, market, start):
+        calls.append(code)
+        return [("2026-12-04", 2354.09)]
+
+    monkeypatch.setattr(regime, "_tencent_full", fake_tencent)
+    monkeypatch.setattr(regime, "_sohu_full", fake_sohu)
+    rows = regime._long_daily("399006", "sz", "2016-01-01")
+    assert calls == ["399006"]
+    assert rows == [("2026-12-04", 2354.09)]
+
+
+def test_long_daily_reports_both_failures(monkeypatch):
+    def boom(name):
+        def f(*a, **k):
+            raise regime.RegimeError(name)
+        return f
+    monkeypatch.setattr(regime, "_tencent_full", boom("腾讯日K HTTP 501"))
+    monkeypatch.setattr(regime, "_sohu_full", boom("搜狐历史 HTTP 502"))
+    with pytest.raises(regime.RegimeError) as ei:
+        regime._long_daily("399006", "sz", "2016-01-01")
+    msg = str(ei.value)
+    assert "腾讯" in msg and "搜狐" in msg      # 两家都点名，不吞掉原因

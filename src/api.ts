@@ -748,6 +748,78 @@ export interface PortfolioResult {
   as_of: string;
 }
 
+// ---------------- 交易账本 ----------------
+
+/** 一笔成交。`trade_date` 是成交日，不是录入日。 */
+export interface Trade {
+  id: number;
+  book: "real" | "paper";
+  trade_date: string;
+  code: string; market: string; kind: string; name: string | null;
+  side: "buy" | "sell";
+  price: number; shares: number; fee: number;
+  strategy: string | null; note: string | null;
+  created_at: string;
+}
+
+/** 账本持仓：成本按**移动加权平均**结转，不是 FIFO。 */
+export interface LedgerPosition {
+  key: string; code: string; market: string; kind: string; name: string;
+  shares: number;
+  avg_cost: number | null; cost_total: number;
+  price: number | null; price_date: string | null;
+  market_value: number | null;
+  pnl: number | null; pnl_pct: number | null;
+  strategy: string | null;
+  priced: boolean;
+}
+
+export interface ClosedLot {
+  code: string; market: string; kind: string; name: string;
+  sell_date: string; shares: number;
+  avg_cost: number; sell_price: number;
+  pnl: number; pnl_pct: number | null;
+  hold_days: number | null;
+  strategy: string | null;
+}
+
+export interface LedgerSummary {
+  trades: number; buys: number; sells: number;
+  open_count: number; closed_count: number;
+  market_value: number | null; open_cost: number | null;
+  unrealized: number | null; realized: number;
+  invested: number; gross_buys: number;
+  total_pnl: number | null; total_pnl_pct: number | null;
+  win_count: number; lose_count: number;
+  win_rate: number | null; avg_hold_days: number | null;
+  /** 总盈利 / 总亏损。没有亏损笔时为 null（∞ 不能当数字上屏） */
+  profit_factor: number | null;
+}
+
+export interface Journal {
+  book: "real" | "paper";
+  trades: Trade[];
+  positions: LedgerPosition[];
+  closed: ClosedLot[];
+  /** 回放时无法执行的成交（例如卖出数量超过持仓） */
+  problems: { id: number; trade_date: string; code: string; market: string;
+    reason: string }[];
+  summary: LedgerSummary;
+  /** 时间加权收益率曲线（已剔除入金/出金） */
+  curve: { date: string; value: number; market_value: number; cash_flow: number }[];
+  benchmark?: PortfolioResult["benchmark"];
+  metrics: FundMetrics & { basis?: string; error?: string };
+  by_strategy: {
+    strategy: string; closed: number; open_count: number;
+    win_rate: number | null; realized: number;
+    avg_hold_days: number | null; open_value: number;
+  }[];
+  failures: { key: string; reason: string }[];
+  gaps: { date: string; missing: string[]; reason: string }[];
+  as_of: string;
+  note: string;
+}
+
 export interface DiagnosticCheck {
   name: string; ok: boolean; ms: number;
   detail: Record<string, unknown> | null; error: string | null;
@@ -936,6 +1008,26 @@ export const api = {
       version: string; db: string; as_of: string; all_ok: boolean;
       checks: DiagnosticCheck[];
     }>("/api/diagnostics"),
+
+  // ---------------- 交易账本 ----------------
+  journal: (book: "real" | "paper" = "real", days = 420) =>
+    req<Journal>("/api/journal" + qs({ book, days })),
+
+  journalTrades: (book: "real" | "paper" = "real") =>
+    req<{ book: string; trades: Trade[]; count: number }>(
+      "/api/journal/trades" + qs({ book })),
+
+  journalAdd: (t: {
+    book: "real" | "paper"; trade_date: string; code: string;
+    side: "buy" | "sell"; price: number; shares: number;
+    fee?: number; strategy?: string | null; note?: string | null;
+  }) => req<{ ok: boolean; trade: Trade }>("/api/journal/trades", {
+    method: "POST", body: JSON.stringify(t),
+  }),
+
+  journalDelete: (id: number, book: "real" | "paper" = "real") =>
+    req<{ ok: boolean; deleted: number }>(
+      `/api/journal/trades/${id}` + qs({ book }), { method: "DELETE" }),
 
   // ---------------- 市场位置 ----------------
   regime: () => req<RegimePosition>("/api/regime/position"),

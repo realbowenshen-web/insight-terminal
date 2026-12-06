@@ -24,6 +24,7 @@ from . import flow
 from . import fundamentals
 from . import funds
 from . import indicators as ind
+from . import journal
 from . import portfolio, regime, valuation
 from . import sources, timing
 from .backtest import BacktestConfig, Bar, Backtester, CostModel, RiskConfig
@@ -45,7 +46,7 @@ def _type_label(kind: str | None) -> str:
     return _TYPE_LABEL.get(kind or "", kind or "未知")
 
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 BJ = timezone(timedelta(hours=8))
 
 app = FastAPI(title="InsightTerminal", version=VERSION)
@@ -1311,6 +1312,69 @@ def portfolio_del(key: str):
     if not n:
         raise HTTPException(404, f"持仓里没有 {key}")
     return {"ok": True, "key": inst.key, "deleted": n}
+
+
+# ============================ 交易账本 ============================
+#
+# 与「我的组合」分工：组合回答"我现在持有什么、这套配置怎么样"，
+# 账本回答"我做过什么、卖掉的赚了多少、业绩曲线怎么走过来的"。
+# 两份数据不互相覆盖 —— 组合允许用户只填份额与成本（很多人懒得记账），
+# 账本则需要完整流水；两者都能独立成立。
+
+
+class TradeIn(BaseModel):
+    book: str = Field("real", description="real 实盘 / paper 模拟")
+    trade_date: str = Field(..., description="成交日 YYYY-MM-DD")
+    code: str = Field(..., description="6 位代码，或 sh/sz/bj/of 前缀")
+    market: str = ""
+    kind: str = ""
+    name: str | None = None
+    side: str = Field(..., description="buy / sell")
+    price: float = Field(..., gt=0)
+    shares: float = Field(..., gt=0)
+    fee: float = Field(0, ge=0)
+    strategy: str | None = None
+    note: str | None = None
+
+
+@app.get("/api/journal")
+def journal_ledger(book: str = Query("real"), days: int = Query(420, ge=60, le=1200)):
+    """一本账的全貌：持仓、已实现、TWR 曲线、基准、策略归因。"""
+    if book not in journal.BOOKS:
+        raise HTTPException(400, f"账本只能是 {'/'.join(journal.BOOKS)}")
+    try:
+        return journal.ledger(book, days=days)
+    except journal.JournalError as e:
+        raise HTTPException(400, str(e)) from None
+
+
+@app.get("/api/journal/trades")
+def journal_trades(book: str = Query("real")):
+    if book not in journal.BOOKS:
+        raise HTTPException(400, f"账本只能是 {'/'.join(journal.BOOKS)}")
+    rows = journal.list_trades(book)
+    return {"book": book, "trades": rows, "count": len(rows)}
+
+
+@app.post("/api/journal/trades")
+def journal_add(req: TradeIn):
+    """记一笔成交。超卖当场拒绝并说明差多少，不做"部分成交"糊过去。"""
+    body = req.model_dump()
+    if req.market:
+        body["code"] = f"{req.market}{req.code.strip().lower()[-6:]}"
+    try:
+        t = journal.add_trade(body)
+    except journal.JournalError as e:
+        raise HTTPException(400, str(e)) from None
+    return {"ok": True, "trade": t}
+
+
+@app.delete("/api/journal/trades/{trade_id}")
+def journal_delete(trade_id: int, book: str = Query("real")):
+    n = journal.delete_trade(trade_id, book)
+    if not n:
+        raise HTTPException(404, f"{book} 账本里没有 id={trade_id} 的成交")
+    return {"ok": True, "deleted": n}
 
 
 def _fund_or_quote_name(code: str, market: str, kind: str) -> str | None:

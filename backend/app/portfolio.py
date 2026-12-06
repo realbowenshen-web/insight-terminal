@@ -385,3 +385,20 @@ def _high_corr_pairs(keys: list[str], names: list[str], m: list[list]) -> list[d
                 out.append({"a": names[i], "b": names[j], "corr": round(v, 3)})
     out.sort(key=lambda x: -x["corr"])
     return out
+
+
+# ---------------------------------------------------------------- 对外出口
+# 交易账本（journal）必须和组合走**同一条取价路径**：否则同一只票在
+# 「组合市值」和「账本市值」两处可能给出两个不同的价，用户第一反应是
+# 平台算错了。这三个包装函数是为了让测试仍然能 patch `_series_for` /
+# `_benchmark` 这类内部实现（包装函数在调用时才解析模块名）。
+def series_for(code: str, market: str, kind: str, days: int = 150) -> dict:
+    return _series_for(code, market, kind, days)
+
+
+def first_name(code: str, market: str, kind: str) -> str | None:
+    return _first_name(code, market, kind)
+
+
+def benchmark(curve: list[dict]) -> dict:
+    return _benchmark(curve)

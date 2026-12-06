@@ -33,6 +33,7 @@ CSI_HEADERS = {
     "Referer": "https://www.csindex.com.cn/",
 }
 TENCENT_KLINE = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+SOHU_HIS = "https://q.stock.sohu.com/hisHq"
 SINA_FUTURES = (
     "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/"
     "var%20_IM0=/InnerFuturesNewService.getDailyKLine"
@@ -158,6 +159,62 @@ def _tencent_full(code: str, market: str, start: str) -> list[tuple[str, float]]
     if not out:
         raise RegimeError(f"腾讯日K无 {sym} 数据")
     return sorted(out.items())
+
+
+def _sohu_full(code: str, market: str, start: str) -> list[tuple[str, float]]:
+    """搜狐历史行情：一次请求拿全历史，不用翻页。
+
+    🔴 为什么需要这一个：风格轮动要十年以上的日线，而 2026-12-06 实测
+    东财 `push2his` RemoteDisconnected 与腾讯 `ifzq` HTTP 501 **同时**发生 ——
+    只挂腾讯时「市场位置」的风格轮动整块空白，界面上看起来像功能没做。
+    搜狐 `hisHq` 一次就回 4007 根（创业板指自 2010-06-01 起），
+    是目前唯一不翻页就能拿全历史的免费源。
+
+    代码前缀：指数 `zs_`（沪深都用 zs_），个股 `cn_`。本模块只取指数。
+    报文列：[日期, 开, 收, 涨跌额, 涨跌幅, 最低, 最高, 成交量, 成交额, 换手]，
+    倒序返回，这里统一排成正序。
+    """
+    sym = f"zs_{code}"
+    try:
+        r = sources._http_get(SOHU_HIS, {
+            "code": sym, "start": start.replace("-", ""),
+            "end": date.today().strftime("%Y%m%d"),
+            "stat": "1", "order": "D", "period": "d"})
+    except Exception as e:
+        raise RegimeError(f"搜狐历史请求失败：{e}") from None
+    if r.status_code != 200:
+        raise RegimeError(f"搜狐历史 HTTP {r.status_code}")
+    try:
+        payload = json.loads(r.content.decode("utf-8", "replace"))
+        hq = payload[0].get("hq") or []
+    except (ValueError, IndexError, AttributeError):
+        raise RegimeError("搜狐历史报文解析失败") from None
+    out: dict[str, float] = {}
+    for row in hq:
+        if len(row) < 3:
+            continue
+        try:
+            out[str(row[0])] = float(row[2])
+        except (TypeError, ValueError):
+            continue
+    if not out:
+        raise RegimeError(f"搜狐历史无 {sym} 数据")
+    return sorted(out.items())
+
+
+def _long_daily(code: str, market: str, start: str) -> list[tuple[str, float]]:
+    """长历史日线：腾讯 → 搜狐。两家都给收盘价，够算相对强弱。
+
+    与 `sources.fetch_kline_daily` 的区别：那条链（东财→腾讯→新浪）单次只回
+    约 1000 根，够看 K 线、不够算十年分位。这里要的是**全历史**，所以单开一条。
+    """
+    errors: list[str] = []
+    for fn, name in ((_tencent_full, "腾讯"), (_sohu_full, "搜狐")):
+        try:
+            return fn(code, market, start)
+        except RegimeError as e:
+            errors.append(f"{name}：{e}")
+    raise RegimeError("；".join(errors))
 
 
 def _sina_futures() -> list[tuple[str, float]]:
@@ -424,8 +481,8 @@ def bottom_lights() -> dict:
 
     # 6. 价值 / 成长
     try:
-        val = _tencent_full("399371", "sz", "2015-01-01")
-        gro = _tencent_full("399370", "sz", "2015-01-01")
+        val = _long_daily("399371", "sz", "2015-01-01")
+        gro = _long_daily("399370", "sz", "2015-01-01")
         r = _ratio(val, gro)
         if not r:
             raise RegimeError("国证价值与成长无共同交易日")
@@ -554,7 +611,7 @@ def style_rotation(start: str = "2016-12-05") -> dict:
     """
     try:
         div = _csi_full("000922")
-        growth = _tencent_full("399006", "sz", "2016-01-01")
+        growth = _long_daily("399006", "sz", "2016-01-01")
     except RegimeError as e:
         return {"error": str(e)}
     gmap = dict(growth)

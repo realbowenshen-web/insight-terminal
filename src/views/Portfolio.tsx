@@ -2,9 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { api, type PortfolioResult } from "../api";
 import { LineChart } from "../components/Charts";
 import {
-  Badge, Empty, ErrorBox, Loading, Panel, Stat,
+  Badge, Empty, ErrorBox, Loading, Panel, Segmented, Stat,
 } from "../components/ui";
 import { fmt, money, pct, pctPlain } from "../lib/format";
+import { JournalPanel } from "./Journal";
 
 const KIND_LABEL: Record<string, string> = {
   stock: "股票", etf: "ETF", lof: "LOF", index: "指数", fund_otc: "场外基金",
@@ -28,6 +29,7 @@ export function PortfolioView({
   const [data, setData] = useState<PortfolioResult | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [tab, setTab] = useState<"eval" | "journal">("eval");
   const [code, setCode] = useState("");
   const [shares, setShares] = useState("");
   const [cost, setCost] = useState("");
@@ -73,8 +75,39 @@ export function PortfolioView({
     }
   };
 
-  if (loading && !data) return <Loading text="正在按最新价格重算组合…" />;
-  if (!data) return <ErrorBox error={err} onRetry={load} />;
+  const tabBar = (
+    <div className="row between">
+      <Segmented
+        options={[
+          { value: "eval", label: "持仓评估" },
+          { value: "journal", label: "交易账本" },
+        ]}
+        value={tab}
+        onChange={(v) => setTab(v)}
+      />
+      <span className="muted tiny">
+        {tab === "eval"
+          ? "按当前填写的份额与成本评估，回答「这套配置怎么样」"
+          : "按每一笔成交回放，回答「我做过什么、实际赚了多少」"}
+      </span>
+    </div>
+  );
+
+  if (tab === "journal") {
+    return (
+      <div className="stack">
+        {tabBar}
+        <JournalPanel onPick={onPick} onPickFund={onPickFund} notify={notify} />
+      </div>
+    );
+  }
+
+  if (loading && !data) {
+    return <div className="stack">{tabBar}<Loading text="正在按最新价格重算组合…" /></div>;
+  }
+  if (!data) {
+    return <div className="stack">{tabBar}<ErrorBox error={err} onRetry={load} /></div>;
+  }
 
   const conc = data.concentration;
   const m = data.metrics;
@@ -86,6 +119,7 @@ export function PortfolioView({
 
   return (
     <div className="stack">
+      {tabBar}
       {/* ---------------- 总览 ---------------- */}
       <Panel
         title="组合总览"
@@ -123,6 +157,9 @@ export function PortfolioView({
         <div className="note-bar mt12">
           无价标的<b>不会被静默丢弃</b>：它们留在持仓表里标「无价」，但不参与市值与权重 ——
           丢一只会让总市值凭空少一块，用户只会以为平台算错。
+          <br />
+          这一页只需要「现在持有什么」；想知道已实现盈亏、真实调仓路径与策略实际成绩，
+          切到<b>「交易账本」</b>记成交。
         </div>
       </Panel>
 
@@ -292,8 +329,10 @@ export function PortfolioView({
                   <div className="muted tiny mt8">{bench!.note}</div>
                 ) : null}
                 <div className="honest mt12">
-                  组合日收益 = Σ(权重 × 标的日收益)，权重用<b>当前权重</b>回溯，
-                  不是真实调仓路径（那需要完整交易流水，本平台没有，也不假装有）。
+                  组合日收益 = Σ(权重 × 标的日收益)，权重用<b>当前权重</b>回溯 ——
+                  它回答的是"如果我按现在这套仓位一直持有会怎样"。
+                  真实调仓路径（分批建仓、中途加减仓、卖掉的票）在
+                  <b>「交易账本」</b>里按每一笔成交逐日盯市算，两者不是同一条线。
                 </div>
               </>
             )}

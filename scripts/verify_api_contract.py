@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -34,6 +35,27 @@ def post(path: str, body: dict) -> dict:
         headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=TIMEOUT) as r:      # noqa: S310
         return json.loads(r.read().decode("utf-8"))
+
+
+def rejected(path: str, body: dict) -> str:
+    """发一个应当被拒的写入请求，返回后端给的拒绝理由（空串 = 竟然被接受了）。
+
+    用它做校验而不是"写进去再删掉"：契约脚本会打在开发机上跑，写进去的记录
+    万一中途崩了就留在用户的账本里，客户会看到一条莫名其妙的「契约校验」成交。
+    """
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(
+        BASE + path, data=data, method="POST",
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:   # noqa: S310
+            r.read()
+            return ""
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode("utf-8")).get("detail") or ""
+        except ValueError:
+            return ""
 
 
 FAILS: list[str] = []
@@ -289,6 +311,22 @@ def main() -> int:
     # 历史里的 config 必须能回填，否则"一键复现"是空话
     if runs.get("rows") and "initial_cash" not in (runs["rows"][0].get("config") or {}):
         FAILS.append("回测.历史：config 里没有 initial_cash，回填会丢本金")
+
+    # ---- 交易账本 ----
+    # 只读校验，写操作一律走"应当被拒"的路径：契约脚本跑在开发机上，
+    # 真写进去的记录万一中途崩了会留在用户账本里。
+    jr = get("/api/journal?book=paper")
+    check("账本", jr, ["book", "trades", "positions", "closed", "problems",
+                       "summary.realized", "summary.win_rate",
+                       "summary.profit_factor", "by_strategy", "curve",
+                       "gaps", "failures", "note", "as_of"])
+    jt = get("/api/journal/trades?book=paper")
+    check("账本.流水", jt, ["book", "trades", "count"])
+    why = rejected("/api/journal/trades", {
+        "book": "paper", "trade_date": "2026-01-06", "code": "600519",
+        "side": "sell", "price": 10, "shares": 999999})
+    if not why:
+        FAILS.append("账本：空账本卖出 999999 股竟然被接受（超卖必须拒绝）")
 
     # ---- 自选池（股票 + 场外基金同池） ----
     wl = get("/api/watchlist")
