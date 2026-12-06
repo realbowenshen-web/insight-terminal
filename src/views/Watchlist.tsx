@@ -3,10 +3,15 @@ import { api, type WatchRow } from "../api";
 import { Chg, Empty, ErrorBox, Loading, Panel } from "../components/ui";
 import { fmt, money } from "../lib/format";
 
+const KIND_LABEL: Record<string, string> = {
+  stock: "股票", etf: "ETF", lof: "LOF", index: "指数", fund_otc: "场外",
+};
+
 export function WatchlistView({
-  onPick, notify,
+  onPick, onPickFund, notify,
 }: {
   onPick: (code: string) => void;
+  onPickFund: (key: string) => void;
   notify: (msg: string, tone?: "ok" | "warn") => void;
 }) {
   const [rows, setRows] = useState<WatchRow[] | null>(null);
@@ -68,7 +73,7 @@ export function WatchlistView({
         <div className="add-row">
           <input
             value={code}
-            placeholder="输入 6 位代码，如 600519 / 000001 / 510300"
+            placeholder="代码：600519 / 510300 / of000001（场外基金带 of）"
             onChange={(e) => setCode(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter") void add(); }}
           />
@@ -99,19 +104,23 @@ export function WatchlistView({
           <table className="tbl">
             <thead>
               <tr>
-                <th>股票</th><th>现价</th><th>涨跌</th><th>涨幅</th>
+                <th>标的</th><th>类型</th><th>现价/净值</th><th>涨跌</th><th>涨幅</th>
                 <th>换手</th><th>量比</th><th>市盈率</th>
                 <th>成交额</th><th>主力净流入</th><th>加入时间</th><th></th>
               </tr>
             </thead>
             <tbody>
               {rows.map((r) => (
-                <tr key={r.code} className="clickable" onClick={() => onPick(r.code)}>
+                <tr key={r.key} className="clickable"
+                  onClick={() => (r.kind === "fund_otc" ? onPickFund(r.key) : onPick(r.key))}>
                   <td>
                     <div className="cell-name">{r.name ?? r.code}</div>
-                    <div className="cell-code">{r.code}</div>
+                    <div className="cell-code">{r.key}</div>
                   </td>
-                  <td className="num">{fmt(r.price)}</td>
+                  <td className="muted tiny">{KIND_LABEL[r.kind] ?? r.kind}</td>
+                  <td className="num">
+                    {r.price_label === "净值" ? fmt(r.price, 4) : fmt(r.price)}
+                  </td>
                   <td className={`num ${(r.change ?? 0) > 0 ? "up" : (r.change ?? 0) < 0 ? "down" : ""}`}>
                     {r.change === null ? "—" : `${r.change > 0 ? "+" : ""}${fmt(r.change)}`}
                   </td>
@@ -126,7 +135,7 @@ export function WatchlistView({
                   <td>
                     <button
                       className="link-btn danger"
-                      onClick={(e) => { e.stopPropagation(); void del(r.code); }}
+                      onClick={(e) => { e.stopPropagation(); void del(r.key); }}
                     >
                       移除
                     </button>
@@ -139,7 +148,9 @@ export function WatchlistView({
       )}
 
       <div className="muted tiny">
-        自选池存在本机 DuckDB（不联网、不上传）；点任意一行进入个股详情。
+        自选池存在本机 DuckDB（不联网、不上传）；<b>股票与基金同池</b>，
+        点股票进行情页、点场外基金进基金页。基金用 `of` 前缀区分同码
+        （000001 平安银行 / of000001 华夏成长），两者可以同时存在于自选。
       </div>
     </div>
   );

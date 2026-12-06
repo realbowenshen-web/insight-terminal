@@ -140,6 +140,9 @@ export interface SectorRow {
 
 export interface FundRow {
   code: string; name: string;
+  /** 交易所市场；后端由 `market_of_fund_code` 统一给出，前端不许自己按前缀猜。 */
+  market?: string | null;
+  kind?: string | null;
   price: number | null; change_pct: number | null;
   change: number | null; volume: number | null;
   amount: number | null; high: number | null; low: number | null;
@@ -194,6 +197,8 @@ export interface Overview {
 
 export interface SnapshotRow {
   code: string; name: string;
+  /** 后端 `market_of_code` 推断（sh/sz/bj）—— 快照源本身不回市场字段。 */
+  market?: string | null;
   price: number | null; change_pct: number | null;
   change?: number | null; amount?: number | null;
   volume_ratio?: number | null; turnover?: number | null;
@@ -278,11 +283,276 @@ export interface TimingIndex {
 }
 
 export interface WatchRow {
-  code: string; name: string | null; note: string | null;
+  /** 统一 key：`sh600519` / `sh510300` / `of000001` —— 增删都用它 */
+  key: string;
+  code: string; market: string; kind: string;
+  name: string | null; note: string | null;
   added_at: string; group_name: string;
   price: number | null; change_pct: number | null; change: number | null;
   turnover: number | null; volume_ratio: number | null; pe: number | null;
-  amount: number | null; main_inflow: number | null; quoted: boolean;
+  amount: number | null; main_inflow: number | null;
+  /** `最新价` 或 `净值` —— 基金没有"现价"，标错口径会被当成行情 */
+  price_label: string;
+  quoted: boolean;
+}
+
+/** 统一搜索结果。kind 决定点进去是哪一个详情页，key 是唯一入口。 */
+export interface SearchHit {
+  key: string; code: string; market: string;
+  kind: "stock" | "etf" | "lof" | "index" | "fund_otc";
+  name: string | null;
+  type_label: string;
+  price: number | null;
+  change_pct: number | null;
+  price_label: string;
+  change?: number | null; amount?: number | null;
+  turnover?: number | null; pe?: number | null;
+  market_cap?: number | null; industry?: string | null;
+  exact?: boolean;
+}
+
+export interface SearchResult {
+  query: string; total: number;
+  rows: SearchHit[]; stocks: SearchHit[]; funds: SearchHit[];
+  exact: string | null;
+  snapshot: SnapshotInfo;
+}
+
+// ---------------- 基金 ----------------
+
+export interface NavPoint {
+  date: string; nav: number | null; adj: number | null; acc_nav?: number | null;
+  ret: number | null;
+}
+
+export interface PeriodReturns {
+  "1w"?: number | null; "1m"?: number | null; "3m"?: number | null;
+  "6m"?: number | null; "1y"?: number | null; "3y"?: number | null;
+  since?: number | null;
+}
+
+export interface FundMetrics {
+  annual_return: number | null; max_drawdown: number | null;
+  volatility: number | null; sharpe: number | null;
+  sortino?: number | null; calmar?: number | null;
+  win_rate: number | null; period?: PeriodReturns;
+  samples: number;
+  /** `adj` = 复权净值（分红再投）；`nav` = 单位净值。口径必须上屏。 */
+  basis?: string;
+}
+
+export interface FundDetail {
+  key: string; code: string; market: string; kind: string;
+  name: string | null;
+  nav: {
+    points: NavPoint[]; total: number;
+    latest: number | null; latest_date: string | null;
+  };
+  metrics: FundMetrics;
+  /** 源方口径的阶段收益，与本地口径不同源，单独标注不混用 */
+  source_period?: PeriodReturns | null;
+  evaluation?: {
+    avg: number | null;
+    items: { name: string; score: number; desc?: string }[];
+  } | null;
+  managers?: {
+    name: string; star: number | null; work_time: string | null;
+    fund_size: number | null; score: number | null;
+    tenure_vs?: { name: string; ret: number | null }[];
+  }[];
+  asset_allocation?: {
+    categories: string[]; stock: (number | null)[]; bond: (number | null)[];
+    cash: (number | null)[]; net_assets: (number | null)[];
+  } | null;
+  scale?: { categories: string[]; values: (number | null)[]; mom: (number | null)[] } | null;
+  holder?: {
+    categories: string[];
+    institution: (number | null)[]; individual: (number | null)[];
+    internal: (number | null)[];
+  } | null;
+  stock_position?: { date: string; ratio: number | null }[];
+  holdings?: { code: string; market: string; key: string; name?: string | null }[];
+  fees?: { source_rate: number | null; current_rate: number | null; min_purchase: number | null } | null;
+  quote?: Quote | null;
+  source: string;
+}
+
+export interface RankRow {
+  code: string; name: string; date: string;
+  nav: number | null; acc_nav: number | null;
+  ret_1d: number | null; ret_1w: number | null; ret_1m: number | null;
+  ret_3m: number | null; ret_6m: number | null; ret_1y: number | null;
+  ret_2y: number | null; ret_3y: number | null;
+  ret_ytd: number | null; ret_since: number | null;
+  established: string | null; score: number | null;
+  fee_original: number | null; fee_current: number | null;
+  scale: number | null; kind: string; market: string;
+}
+
+// ---------------- 资金面 ----------------
+
+export interface FlowBoard {
+  northbound?: {
+    rows: { key: string; label: string; net_in: number | null;
+      remain: number | null; threshold: number | null;
+      date: string | null; status: number | null; pending: boolean }[];
+    north_total: number | null; note: string | null; source: string | null;
+    error?: string;
+  };
+  billboard?: {
+    rows: { date: string; code: string; name: string; close: number | null;
+      change_pct: number | null; net_buy: number | null; deal_amt: number | null;
+      amount_ratio: number | null; reason: string | null; explain: string | null;
+      institution: boolean | null; turnover: number | null }[];
+    date?: string; source: string | null; error?: string;
+  };
+  block_trade?: {
+    rows: { date: string; code: string; name: string; price: number | null;
+      premium: number | null; volume: number | null; amount: number | null;
+      buyer: string | null; seller: string | null;
+      institution_buy: boolean | null }[];
+    source: string | null; error?: string;
+  };
+  org_survey?: {
+    rows: { date: string; code: string; name: string; org: string | null;
+      org_type: string | null; receive_way: string | null }[];
+    /** 最新一条调研的日期（表头显示"截至哪天"，避免把半月前的记录当今天）。 */
+    date?: string | null;
+    source: string | null; error?: string;
+  };
+}
+
+export interface StockFlow {
+  code: string; days: number; source?: string | null;
+  /** 主力净流入累计（元）。只累加有值的行，源给 null 的日子不进总和。 */
+  main_total?: number | null;
+  rows: { date: string; main: number | null; super: number | null;
+    large: number | null; medium: number | null; small: number | null;
+    close?: number | null; change_pct?: number | null }[];
+  /** 走兜底源时的原因（东财不可用 → 新浪）。有值就必须上屏，
+   *  否则用户看不出"大/中/小单是 null"是缺数据还是真的 0。 */
+  degraded?: string | null;
+  note?: string | null;
+}
+
+/** 十大流通股东。`end_date` 是**报告期**（不是抓取日）—— 必须上屏，
+ *  否则用户会把三个月前的持仓当成最新披露。 */
+export interface HolderResult {
+  code: string; symbol?: string;
+  end_date: string | null;
+  has_national_team: boolean;
+  rows: {
+    holder: string; shares: number | null; ratio: number | null;
+    change: number | null; rank: number | null;
+    /** 命中的国家队关键词（如「中央汇金」）；未命中为 null。 */
+    national_team: string | null;
+  }[];
+  source: string; note?: string | null;
+}
+
+// ---------------- 估值 ----------------
+export interface BondYield {
+  date: string;
+  cn: { "2y": number | null; "5y": number | null; "10y": number | null; "30y": number | null };
+  us: { "2y": number | null; "5y": number | null; "10y": number | null; "30y": number | null };
+  cn_10y_minus_2y: number | null;
+  us_10y_minus_2y: number | null;
+  cn_us_10y_spread: number | null;
+  history: { date: string; "2y": number | null; "5y": number | null;
+    "10y": number | null; "30y": number | null }[];
+  source: string;
+}
+
+export interface IndexValuation {
+  code: string; name: string | null;
+  pe: number | null; pb: number | null;
+  pe_percentile: number | null; pb_percentile: number | null;
+  pe_valid?: boolean;
+  grade: string | null;
+  roe?: number | null; dividend_yield?: number | null;
+  date: string | null; source: string;
+}
+
+export interface IndexValuationList {
+  items: IndexValuation[]; total: number; truncated: boolean;
+  distribution: Record<string, number>; source: string;
+}
+
+export interface SpreadRow {
+  code: string; name: string | null; pe: number | null;
+  earnings_yield?: number | null; erp: number | null;
+  pe_percentile: number | null; grade: string | null;
+  source: string | null; error?: string | null;
+}
+
+export interface SpreadResult {
+  bond_10y: number | null; bond_date: string; rows: SpreadRow[];
+  note: string; source: string;
+}
+
+export interface StockValuation {
+  code: string; market: string; symbol: string;
+  pe: number | null; pb: number | null;
+  pe_percentile: number | null; pb_percentile: number | null;
+  grade: string | null;
+  pe_median: number | null; pb_median: number | null;
+  pe_min: number | null; pe_max: number | null;
+  samples: number; window_days: number; sufficient: boolean;
+  note: string | null; source: string;
+}
+
+// ---------------- 组合 ----------------
+
+export interface PortfolioPosition {
+  code: string; market: string; kind: string; key: string; name: string;
+  shares: number; cost: number;
+  price: number | null; price_date: string | null;
+  market_value: number | null; cost_basis: number;
+  pnl: number | null; pnl_pct: number | null;
+  weight: number | null;
+  priced: boolean; source: string | null;
+  industry: string | null; error: string | null;
+}
+
+export interface PortfolioResult {
+  positions: PortfolioPosition[];
+  total_value: number | null; total_cost: number | null;
+  pnl: number | null; pnl_pct: number | null;
+  concentration: {
+    hhi: number | null; grade: string | null;
+    top5: number | null; count: number;
+    max_weight: number | null; alerts: string[];
+  };
+  industry: { name: string; value: number; weight: number | null }[];
+  correlation: {
+    keys: string[]; names: string[];
+    matrix: (number | null)[][];
+    high_pairs: { a: string; b: string; corr: number }[];
+  };
+  curve: { date: string; value: number }[];
+  /** 基准对比（沪深300）。`error` 有值表示基准取不到 —— 组合自身指标仍然有效，
+   *  此时界面只显示组合曲线，**不能**把缺失的基准画成一条 0 线。 */
+  benchmark?: {
+    code: string; name: string; source?: string | null;
+    curve?: { date: string; value: number }[];
+    return?: number | null; portfolio_return?: number | null;
+    excess?: number | null; max_drawdown?: number | null;
+    note?: string | null; error?: string;
+  };
+  metrics: FundMetrics & { basis?: string; error?: string };
+  attribution: { code: string; name: string; weight: number | null;
+    pnl: number | null; pnl_pct: number | null; contrib: number | null }[];
+  valuation?: {
+    weighted_percentile: number | null; grade: string | null;
+    coverage: number; rows: { key: string; name: string; weight: number | null;
+      pe: number | null; pe_percentile: number | null;
+      grade: string | null; error: string | null }[];
+    note?: string; error?: string;
+  };
+  warnings: string[];
+  priced_count: number; unpriced_count: number;
+  holdings_count?: number;
+  as_of: string;
 }
 
 export interface DiagnosticCheck {
@@ -328,8 +598,7 @@ export const api = {
   strategies: () => req<{ rows: StrategyMeta[] }>("/api/strategies"),
 
   search: (q: string, limit = 20) =>
-    req<{ query: string; total: number; rows: SnapshotRow[]; snapshot: SnapshotInfo }>(
-      "/api/search" + qs({ q, limit })),
+    req<SearchResult>("/api/search" + qs({ q, limit })),
 
   timingIndex: (symbol = "sh000001") =>
     req<TimingIndex>("/api/timing/index" + qs({ symbol })),
@@ -340,16 +609,66 @@ export const api = {
     req<{ rows: WatchRow[]; quote_error: string | null; missing: string[];
       as_of: string }>("/api/watchlist"),
 
-  watchAdd: (code: string, note?: string) =>
-    req<{ ok: boolean; code: string; name?: string; already: boolean }>(
+  watchAdd: (key: string, note?: string) =>
+    req<{ ok: boolean; key: string; code: string; market: string;
+      kind?: string; name?: string; already: boolean }>(
       "/api/watchlist", {
         method: "POST",
-        body: JSON.stringify({ code, note, group_name: "默认" }),
+        body: JSON.stringify({ code: key, note, group_name: "默认" }),
       }),
 
-  watchDel: (code: string) =>
-    req<{ ok: boolean; code: string }>(`/api/watchlist/${code}`, {
+  watchDel: (key: string) =>
+    req<{ ok: boolean; key: string }>(`/api/watchlist/${encodeURIComponent(key)}`, {
       method: "DELETE",
+    }),
+
+  fund: (key: string) => req<FundDetail>(`/api/fund/${encodeURIComponent(key)}`),
+
+  fundRank: (fundType = "all", sort = "1nzf", order = "desc", page = 1, size = 50) =>
+    req<{ fund_type: string; rows: RankRow[]; page: number; returned: number; as_of: string }>(
+      "/api/funds/rank" + qs({ fund_type: fundType, sort, order, page, size })),
+
+  flowBoard: (limit = 20) => req<FlowBoard>("/api/flow/board" + qs({ limit })),
+
+  flowStock: (symbol: string, days = 20) =>
+    req<StockFlow>(`/api/flow/stock/${encodeURIComponent(symbol)}` + qs({ days })),
+
+  flowEtf: () => req<{ rows: Record<string, unknown>[]; source: string; note: string }>(
+    "/api/flow/etf"),
+
+  /** 十大流通股东（定期报告口径，滞后一个季度）。场外基金会 400。 */
+  flowHolders: (symbol: string, size = 10) =>
+    req<HolderResult>(`/api/flow/holders/${encodeURIComponent(symbol)}` + qs({ size })),
+
+  bondYield: (days = 60) => req<BondYield>("/api/valuation/yield" + qs({ days })),
+
+  valIndices: (limit = 100) =>
+    req<IndexValuationList>("/api/valuation/indices" + qs({ limit })),
+
+  valIndex: (code: string) =>
+    req<IndexValuation>(`/api/valuation/index/${encodeURIComponent(code)}`),
+
+  valSpread: () => req<SpreadResult>("/api/valuation/spread"),
+
+  valStock: (symbol: string, days = 1250) =>
+    req<StockValuation>(`/api/valuation/stock/${encodeURIComponent(symbol)}` + qs({ days })),
+
+  portfolio: (days = 150) => req<PortfolioResult>("/api/portfolio" + qs({ days })),
+
+  portfolioUpsert: (h: { code: string; shares: number; cost: number;
+    name?: string; note?: string }) =>
+    req<{ ok: boolean; key: string; name: string | null }>("/api/portfolio", {
+      method: "POST", body: JSON.stringify(h),
+    }),
+
+  portfolioDel: (key: string) =>
+    req<{ ok: boolean; key: string }>(`/api/portfolio/${encodeURIComponent(key)}`, {
+      method: "DELETE",
+    }),
+
+  portfolioEval: (holdings: { code: string; shares: number; cost: number }[], days = 150) =>
+    req<PortfolioResult>("/api/portfolio/evaluate", {
+      method: "POST", body: JSON.stringify({ holdings, days }),
     }),
 
   diagnostics: () =>

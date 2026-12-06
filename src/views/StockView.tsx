@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, type StockDetail } from "../api";
+import {
+  api, type HolderResult, type StockDetail, type StockFlow, type StockValuation,
+} from "../api";
 import { CandleChart } from "../components/Charts";
-import { Badge, Chg, ErrorBox, Loading, Panel, Segmented, Stat } from "../components/ui";
-import { dateOnly, fmt, hands, money } from "../lib/format";
+import {
+  AddPosition, Badge, Chg, ErrorBox, Loading, Panel, Segmented, Stat,
+} from "../components/ui";
+import { dateOnly, fmt, hands, money, pctPlain, trendClass } from "../lib/format";
 
 const RANGES = [
   { value: "60", label: "60日" },
@@ -12,17 +16,25 @@ const RANGES = [
 ];
 
 export function StockView({
-  symbol, onPick, onBacktest, notify,
+  symbol, onPick, onBacktest, onPickFund, notify,
 }: {
   symbol: string;
   onPick: (s: string) => void;
   onBacktest: (s: string) => void;
+  onPickFund: (key: string) => void;
   notify: (msg: string, tone?: "ok" | "warn") => void;
 }) {
   const [limit, setLimit] = useState("250");
   const [data, setData] = useState<StockDetail | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  // 估值分位与资金流**独立容错**：任一源挂了不该让 K 线也消失
+  const [val, setVal] = useState<StockValuation | null>(null);
+  const [valErr, setValErr] = useState<string | null>(null);
+  const [flow, setFlow] = useState<StockFlow | null>(null);
+  const [flowErr, setFlowErr] = useState<string | null>(null);
+  const [holders, setHolders] = useState<HolderResult | null>(null);
+  const [holdersErr, setHoldersErr] = useState<string | null>(null);
 
   const load = useCallback(async (refresh = false) => {
     setLoading(true);
@@ -39,10 +51,51 @@ export function StockView({
 
   useEffect(() => { void load(); }, [load]);
 
+  useEffect(() => {
+    let alive = true;
+    setVal(null); setValErr(null); setFlow(null); setFlowErr(null);
+    void (async () => {
+      try {
+        const v = await api.valStock(symbol);
+        if (alive) setVal(v);
+      } catch (e) {
+        if (alive) setValErr(e instanceof Error ? e.message : String(e));
+      }
+    })();
+    void (async () => {
+      try {
+        const f = await api.flowStock(symbol, 20);
+        if (alive) setFlow(f);
+      } catch (e) {
+        if (alive) setFlowErr(e instanceof Error ? e.message : String(e));
+      }
+    })();
+    // 十大股东：季报口径，一天更不了几次，但仍然独立容错 ——
+    // datacenter 偶发拒连，不能因为这块挂了让整页 K 线消失。
+    void (async () => {
+      try {
+        const h = await api.flowHolders(symbol, 10);
+        if (alive) setHolders(h);
+      } catch (e) {
+        if (alive) setHoldersErr(e instanceof Error ? e.message : String(e));
+      }
+    })();
+    return () => { alive = false; };
+  }, [symbol]);
+
   const addWatch = async () => {
     try {
       const r = await api.watchAdd(symbol);
       notify(r.already ? "已在自选池中" : `已加入自选：${r.name ?? symbol}`, "ok");
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e), "warn");
+    }
+  };
+
+  const addPortfolio = async (shares: number, cost: number) => {
+    try {
+      await api.portfolioUpsert({ code: symbol, shares, cost });
+      notify(`已加入组合：${shares} 股 @ ${cost}`, "ok");
     } catch (e) {
       notify(e instanceof Error ? e.message : String(e), "warn");
     }
@@ -65,6 +118,13 @@ export function StockView({
           {q?.industry ? <Badge tone="info">{q.industry}</Badge> : null}
           <div className="stock-actions">
             <button className="btn ghost sm" onClick={addWatch}>加入自选</button>
+            <AddPosition onAdd={addPortfolio} defaultShares={100} />
+            {/* 场内 ETF/LOF 的"基金视角"（净值/规模/持仓）在基金页，这里给个直达入口，
+                否则用户只能看到 K 线和指标，以为平台不支持基金。 */}
+            {/^(sh5|sz1[568])/.test(`${data.market}${data.symbol}`) ? (
+              <button className="btn ghost sm"
+                onClick={() => onPickFund(`${data.market}${data.symbol}`)}>看基金详情</button>
+            ) : null}
             <button className="btn ghost sm" onClick={() => onBacktest(symbol)}>回测此股</button>
             <button className="btn ghost sm" onClick={() => void load(true)}>刷新</button>
           </div>
@@ -163,6 +223,68 @@ export function StockView({
         </div>
       </Panel>
 
+      <Panel title="估值分位（自身历史 · 近5年）" className="span-6"
+        extra={val?.grade ? <Badge tone={val.grade === "低估" || val.grade === "偏低" ? "down"
+          : val.grade === "高估" || val.grade === "偏高" ? "up" : "info"}>{val.grade}</Badge> : null}>
+        {valErr ? <ErrorBox error={valErr} /> : !val ? <Loading text="正在算 PE/PB 分位…" /> : (
+          <>
+            <div className="mini-grid" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
+              <Stat label="PE" value={fmt(val.pe)} hint={`中位 ${fmt(val.pe_median)}`} />
+              <Stat label="PE 分位" value={val.pe_percentile === null ? "—" : pctPlain(val.pe_percentile * 100, 0)}
+                hint={`区间 ${fmt(val.pe_min)} ~ ${fmt(val.pe_max)}`} />
+              <Stat label="PB" value={fmt(val.pb)} hint={`中位 ${fmt(val.pb_median)}`} />
+            </div>
+            <div className="pct-track mt12">
+              <div className="pct-pin" style={{ left: `${Math.max(0, Math.min(100, (val.pe_percentile ?? 0) * 100))}%` }} />
+            </div>
+            <div className="pct-scale"><span>低估</span><span>中性</span><span>高估</span></div>
+            <div className="muted tiny mt8">
+              {val.sufficient
+                ? `样本 ${val.samples} 个交易日 · 源 ${val.source}`
+                : val.note ?? "历史样本不足，不提供分位"}
+            </div>
+          </>
+        )}
+      </Panel>
+
+      <Panel title="资金流（近 8 个交易日 · 元）" className="span-6"
+        extra={<span className="muted tiny">主力 = 超大单 + 大单</span>}>
+        {flowErr ? <ErrorBox error={flowErr} /> : !flow ? <Loading text="正在取资金流…" /> :
+          !flow.rows?.length ? <div className="empty">该标的没有资金流数据</div> : (
+            <>
+              {/* 降级提示必须显式上屏：新浪兜底只给主力与超大单，
+                  大/中/小单会是"—"。不说明的话，用户会以为那三档真的是 0。 */}
+              {flow.degraded ? (
+                <div className="warn-bar tiny mb8">{flow.degraded}</div>
+              ) : null}
+              <table className="tbl metric-tbl">
+                <thead><tr><th>日期</th><th>主力</th><th>超大单</th><th>大单</th><th>中单</th><th>小单</th></tr></thead>
+                <tbody>
+                  {flow.rows.slice(-8).reverse().map((r) => (
+                    <tr key={r.date}>
+                      <td>{r.date}</td>
+                      {/* 后端一律回**元**，直接用 `toFixed` 会打出 10 位数；
+                          `money()` 降到亿/万，且 null 显示 "—" 而不是 0。 */}
+                      <td className={`num ${trendClass(r.main)}`}>{money(r.main)}</td>
+                      <td className={`num ${trendClass(r.super)}`}>{money(r.super)}</td>
+                      <td className={`num ${trendClass(r.large)}`}>{money(r.large)}</td>
+                      <td className="num muted">{money(r.medium)}</td>
+                      <td className="num muted">{money(r.small)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div className="muted tiny mt8">{flow.note ?? "单位元；正=净流入"}</div>
+              {flow.main_total != null ? (
+                <div className="muted tiny mt8">
+                  近 {flow.days} 日主力累计：
+                  <span className={`num ${trendClass(flow.main_total)}`}>{money(flow.main_total)}</span>
+                </div>
+              ) : null}
+            </>
+          )}
+      </Panel>
+
       <Panel title="策略信号（8 个策略对最新一根的判断）" className="span-6">
         <div className="signal-grid">
           {data.signals.map((s) => (
@@ -178,6 +300,52 @@ export function StockView({
             </div>
           ))}
         </div>
+      </Panel>
+
+      {/* ---------------- 股东与国家队 ---------------- */}
+      <Panel title="十大流通股东 · 国家队标记" className="span-6"
+        extra={holders?.end_date ? (
+          <span className="muted tiny">报告期 {holders.end_date}</span>
+        ) : null}>
+        {holdersErr ? <ErrorBox error={holdersErr} /> : !holders ? <Loading text="正在取股东名册…" /> :
+          !holders.rows.length ? <div className="empty">该标的没有可用的股东名册</div> : (
+            <>
+              {/* 有没有国家队席位，要一句话说清，不能只在表格里藏个标签 ——
+                  用户问的就是"国家队在不在"，让他自己去 10 行里找是刁难。 */}
+              <div className="note-bar mb8">
+                {holders.has_national_team
+                  ? "本期十大流通股东中出现国家队席位（下方已标出）"
+                  : "本期十大流通股东中没有识别到国家队席位 —— 这是「这家公司没有」，不是「取不到」"}
+              </div>
+              <table className="tbl metric-tbl">
+                <thead><tr><th>#</th><th>股东</th><th>占流通股</th><th>较上期</th></tr></thead>
+                <tbody>
+                  {holders.rows.map((r, i) => (
+                    <tr key={`${r.rank}-${i}`}>
+                      <td className="muted tiny">{r.rank ?? i + 1}</td>
+                      <td style={{ textAlign: "left" }}>
+                        <div className="cell-name" style={{ fontWeight: r.national_team ? 600 : 400 }}>
+                          {r.holder}
+                        </div>
+                        {r.national_team ? (
+                          <span className="hit-kind" title="按席位名称关键词识别，不代表其当前持仓意图">
+                            国家队 · {r.national_team}
+                          </span>
+                        ) : null}
+                      </td>
+                      <td className="num">{r.ratio === null ? "—" : pctPlain(r.ratio, 2)}</td>
+                      <td><Chg value={r.change == null ? null : r.change / 1e4}
+                        suffix="万股" digits={0} /></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div className="honest mt8">
+                定期报告口径，<b>滞后一个季度</b>：{holders.end_date ?? "—"} 的数据反映的是一个季度前
+                的持仓，不能当实时信号用。{holders.note ?? ""}
+              </div>
+            </>
+          )}
       </Panel>
 
       <div className="muted tiny">

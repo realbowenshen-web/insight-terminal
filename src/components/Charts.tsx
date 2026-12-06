@@ -275,3 +275,91 @@ export function EquityChart({
     </div>
   );
 }
+
+/** 通用折线：净值曲线 / 组合曲线 / 国债收益率都用它。
+ *
+ * 为什么不复用 EquityChart：那张图是"金额 + 初始资金基线 + 样本外阴影"的专用图，
+ * 硬塞净值（起点 1.0）和收益率（可能为负）会得到一条贴边的线。
+ * 这里只做一件事：把一串点画出来，并且**缺口断开**（数据缺失不连直线糊过去）。
+ */
+export function LineChart({
+  points, height = 200, color = "var(--accent)", baseline, fmtY, area = true,
+  yMin, yMax, compare, compareLabel,
+}: {
+  points: { date: string; value: number }[];
+  height?: number;
+  color?: string;
+  /** 参考线（如 1.0、0%）。传了就画一条虚线。 */
+  baseline?: number | null;
+  fmtY?: (v: number) => string;
+  area?: boolean;
+  yMin?: number | null;
+  yMax?: number | null;
+  /** 对照序列（如基准指数），画成同轴的灰色虚线。
+   *  为什么同轴同起点：分开两张图会被自动缩放骗成"看起来差不多"，
+   *  只有叠在一起、共用一套 y 轴，才看得出"我跑输了多少"。 */
+  compare?: { date: string; value: number }[] | null;
+  compareLabel?: string;
+}) {
+  const [ref, width] = useWidth<HTMLDivElement>();
+  const padL = 8, padR = 46, padT = 10, padB = 18;
+  const h = height - padT - padB;
+  const w = Math.max(10, width - padL - padR);
+  const vals = points.map((p) => p.value).filter((v) => Number.isFinite(v));
+  const cmp = (compare ?? []).filter((p) => Number.isFinite(p.value));
+  if (!width || vals.length < 2) {
+    return <div ref={ref} className="chart-empty" style={{ height }}>
+      {width ? "数据不足，无法画图" : ""}
+    </div>;
+  }
+  const all = cmp.length ? vals.concat(cmp.map((p) => p.value)) : vals;
+  const lo0 = yMin ?? Math.min(...all, baseline ?? Infinity);
+  const hi0 = yMax ?? Math.max(...all, baseline ?? -Infinity);
+  const pad = (hi0 - lo0) * 0.08 || Math.abs(hi0) * 0.02 || 1;
+  const lo = lo0 - pad, hi = hi0 + pad;
+  const x = (i: number) => padL + (i / Math.max(1, points.length - 1)) * w;
+  const y = (v: number) => padT + (1 - (v - lo) / Math.max(1e-9, hi - lo)) * h;
+  const d = points
+    .map((p, i) => `${i === 0 ? "M" : "L"}${x(i).toFixed(1)},${y(p.value).toFixed(1)}`)
+    .join(" ");
+  // 对照序列按**下标**对齐（调用方保证同日期轴同长度），不按日期重排 ——
+  // 重排后 x 坐标会与主轴错位，看起来像"基准在某天跳变"。
+  const dc = cmp
+    .map((p, i) => `${i === 0 ? "M" : "L"}${x(i).toFixed(1)},${y(p.value).toFixed(1)}`)
+    .join(" ");
+  const areaD = `${d} L${x(points.length - 1).toFixed(1)},${padT + h} L${padL},${padT + h} Z`;
+  const fy = fmtY ?? ((v: number) => v.toFixed(2));
+  return (
+    <div ref={ref} className="chart-wrap" style={{ height }}>
+      <svg width={width} height={height} className="chart">
+        {baseline !== null && baseline !== undefined ? (
+          <>
+            <line x1={padL} x2={padL + w} y1={y(baseline)} y2={y(baseline)}
+              className="baseline" strokeDasharray="4 4" />
+            <text x={padL + w + 6} y={y(baseline) + 3.5} className="axis-text">
+              {fy(baseline)}
+            </text>
+          </>
+        ) : null}
+        {area ? <path d={areaD} fill={color} opacity={0.10} /> : null}
+        {dc ? <path d={dc} fill="none" stroke="var(--text-3, #8b93a7)"
+          strokeWidth={1.3} strokeDasharray="5 3" /> : null}
+        <path d={d} fill="none" stroke={color} strokeWidth={1.6} />
+        <text x={padL + w + 6} y={y(points[points.length - 1].value) + 3.5}
+          className="axis-text hot">
+          {fy(points[points.length - 1].value)}
+        </text>
+        <text x={padL} y={height - 4} className="axis-text">{points[0].date}</text>
+        <text x={padL + w} y={height - 4} className="axis-text" textAnchor="end">
+          {points[points.length - 1].date}
+        </text>
+      </svg>
+      {dc && compareLabel ? (
+        <div className="chart-legend">
+          <span className="lg-item"><i style={{ background: color }} />组合</span>
+          <span className="lg-item"><i className="dash" />{compareLabel}</span>
+        </div>
+      ) : null}
+    </div>
+  );
+}

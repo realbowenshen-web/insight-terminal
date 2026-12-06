@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
 export function Panel({
   title, extra, children, className, dense,
@@ -110,6 +110,47 @@ export function Chg({
   return (
     <span className={`num ${cls}`}>
       {value > 0 ? "+" : ""}{value.toFixed(digits)}{suffix}
+    </span>
+  );
+}
+
+/** 「加入组合」小表单：份额 + 成本，一次只加一只。
+ *
+ * 为什么不用 window.prompt：桌面端 WebView 的 prompt 在 macOS 上会被拦截
+ * （返回 null），用户点了没反应还以为是按钮坏了。内联表单最稳。
+ */
+export function AddPosition({
+  onAdd, defaultShares = 1000, compact = true,
+}: {
+  onAdd: (shares: number, cost: number) => Promise<void> | void;
+  defaultShares?: number;
+  compact?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [shares, setShares] = useState(String(defaultShares));
+  const [cost, setCost] = useState("");
+  const [busy, setBusy] = useState(false);
+  if (!open) {
+    return (
+      <button className={`btn ghost ${compact ? "sm" : ""}`} onClick={() => setOpen(true)}>
+        加入组合
+      </button>
+    );
+  }
+  const s = Number(shares), c = Number(cost);
+  const ok = Number.isFinite(s) && s > 0 && Number.isFinite(c) && c >= 0 && cost !== "";
+  return (
+    <span className="add-pos">
+      <input className="minput" value={shares} onChange={(e) => setShares(e.target.value)}
+        placeholder="份额" />
+      <input className="minput" value={cost} onChange={(e) => setCost(e.target.value)}
+        placeholder="成本价" />
+      <button className="btn sm" disabled={!ok || busy}
+        onClick={async () => {
+          setBusy(true);
+          try { await onAdd(s, c); setOpen(false); } finally { setBusy(false); }
+        }}>确认</button>
+      <button className="btn ghost sm" onClick={() => setOpen(false)}>取消</button>
     </span>
   );
 }

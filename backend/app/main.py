@@ -20,16 +20,31 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from . import flow
+from . import funds
 from . import indicators as ind
+from . import portfolio, valuation
 from . import sources, timing
 from .backtest import BacktestConfig, Bar, Backtester, CostModel, RiskConfig
 from .db import connect, db_path, migrate
 from .scanner import Filter
 from .scanner import scan as run_scan
-from .sources import FS_ALL_A, SourceError, fetch_kline_daily, fqt_of, parse_symbol
+from .sources import (FS_ALL_A, KIND_ETF, KIND_FUND_OTC, KIND_INDEX,
+                      KIND_LOF, KIND_STOCK, SourceError,
+                      fetch_kline_daily, fqt_of, parse_symbol)
 from .strategies import STRATEGIES, build, last_signals
 
-VERSION = "0.2.1"
+#: 标的类别 → 界面标签。**只此一份**：先前 4 个端点各抄了一个字典，
+#: 加"指数"时漏了两处，搜索结果里直接显示成 `stock` 这种机器话。
+_TYPE_LABEL = {KIND_STOCK: "股票", KIND_ETF: "场内ETF", KIND_LOF: "场内LOF",
+               KIND_INDEX: "指数", KIND_FUND_OTC: "场外基金"}
+
+
+def _type_label(kind: str | None) -> str:
+    return _TYPE_LABEL.get(kind or "", kind or "未知")
+
+
+VERSION = "0.3.1"
 BJ = timezone(timedelta(hours=8))
 
 app = FastAPI(title="InsightTerminal", version=VERSION)
@@ -273,47 +288,134 @@ def market_list(
 
 @app.get("/api/search")
 def search(q: str = Query(..., min_length=1), limit: int = Query(20, ge=1, le=50)):
-    """按代码/名称在全市场快照里搜；**6 位纯代码先走直查**。
+    """统一搜索：A 股 + 场内 ETF/LOF + 场外基金，一个框搜全平台。
 
-    为什么要有直查：快照只含 A 股，ETF/LOF（510300、159915）和北交所新代码
-    不在里面，只靠快照搜会把"平台主打选基"变成搜不到基金。
-    直查命中就置顶，命中不了（代码不存在）再退回快照名称匹配。
+    为什么要重写（2026-12-06）：原来只搜 A 股快照，用户搜"创新药"、"消费"
+    一条基金都出不来 —— 而"选基"正是这个平台的主线之一。基金名也不在
+    A 股快照里，靠快照永远搜不到。
+
+    三段取数：
+      1. **精确代码**：`of000001` 直查场外基金；6 位纯代码直查报价（股票/ETF/LOF 通吃）
+      2. **A 股快照**：代码或名称包含匹配
+      3. **基金名录**（3 万只，磁盘缓存一天）：代码/名称/拼音缩写匹配
+
+    `exact` 回的是**统一 key**（`sh600519` / `of000001`），前端拿它直接跳详情，
+    不需要自己拼前缀。
     """
     t = q.strip().lower()
     if not t:
-        return {"query": q, "total": 0, "rows": [], "exact": None}
+        return {"query": q, "total": 0, "rows": [], "exact": None,
+                "stocks": [], "funds": []}
 
     exact = None
-    if re.fullmatch(r"(sh|sz|bj)?\d{6}", t):
+    # ---- 1) 精确代码 ----
+    if re.fullmatch(r"(of|sh|sz|bj)\d{6}", t):
         try:
-            code, market = sources.parse_symbol(t)
-            qt = sources.fetch_quote(code, market)
-            exact = {"code": qt.get("code"), "name": qt.get("name"),
-                     "price": qt.get("price"), "change_pct": qt.get("change_pct"),
-                     "change": qt.get("change"), "amount": qt.get("amount"),
-                     "turnover": qt.get("turnover"), "pe": qt.get("pe"),
-                     "market_cap": qt.get("market_cap"), "industry": qt.get("industry"),
-                     "_market": market}
+            inst = sources.parse_instrument(t)
+            if inst.kind == KIND_FUND_OTC:
+                d = funds.otc_detail(inst.code)
+                exact = {"key": inst.key, "code": inst.code, "market": inst.market,
+                         "kind": inst.kind, "name": d.get("name"),
+                         "type_label": "场外基金", "price": d["nav"]["latest"],
+                         "change_pct": (d["nav"]["points"][-1].get("ret")
+                                        if d["nav"]["points"] else None),
+                         "price_label": "净值"}
+            else:
+                qt = sources.fetch_quote(inst.code, inst.market)
+                exact = {"key": inst.key, "code": inst.code, "market": inst.market,
+                         "kind": inst.kind, "name": qt.get("name"),
+                         "type_label": _type_label(inst.kind),
+                         "price": qt.get("price"),
+                         "change_pct": qt.get("change_pct"),
+                         "change": qt.get("change"), "amount": qt.get("amount"),
+                         "turnover": qt.get("turnover"), "pe": qt.get("pe"),
+                         "market_cap": qt.get("market_cap"),
+                         "industry": qt.get("industry"), "price_label": "最新价"}
         except (ValueError, SourceError):
-            exact = None   # 代码不合法或该代码不存在 —— 回退到名称搜索，不报错
+            exact = None      # 代码不存在就退回名称搜索，不报错
+    elif re.fullmatch(r"\d{6}", t):
+        # 纯 6 位：先按场内查（覆盖股票/ETF/LOF），查不到再试场外基金
+        try:
+            inst = sources.parse_instrument(t)
+            qt = sources.fetch_quote(inst.code, inst.market)
+            if qt.get("name"):
+                exact = {"key": inst.key, "code": inst.code, "market": inst.market,
+                         "kind": inst.kind, "name": qt.get("name"),
+                         "type_label": _type_label(inst.kind),
+                         "price": qt.get("price"),
+                         "change_pct": qt.get("change_pct"),
+                         "change": qt.get("change"), "amount": qt.get("amount"),
+                         "turnover": qt.get("turnover"), "pe": qt.get("pe"),
+                         "market_cap": qt.get("market_cap"),
+                         "industry": qt.get("industry"), "price_label": "最新价"}
+        except (ValueError, SourceError):
+            exact = None
+        if exact is None:
+            hits = [h for h in funds.search_funds(t, 3) if h["code"] == t]
+            if hits:
+                h = hits[0]
+                try:
+                    d = funds.fund_detail(h["key"])
+                    exact = {"key": h["key"], "code": h["code"], "market": h["market"],
+                             "kind": h["kind"], "name": d.get("name") or h["name"],
+                             "type_label": h["type"], "price": d["nav"]["latest"],
+                             "change_pct": (d["nav"]["points"][-1].get("ret")
+                                            if d["nav"]["points"] else None),
+                             "price_label": "净值"}
+                except (SourceError, ValueError):
+                    exact = {**h, "type_label": h["type"], "price": None,
+                             "change_pct": None, "price_label": "净值"}
 
+    # ---- 2) A 股快照 ----
     raw = t[2:] if t[:2] in ("sh", "sz", "bj") else t
-    rows = sources.fetch_all_a_shares()
-    hits = [
-        r for r in rows
-        if raw in str(r.get("code") or "") or raw in str(r.get("name") or "").lower()
-    ]
-    if exact:
-        hits = [r for r in hits if str(r.get("code")) != str(exact["code"])]
-    hits.sort(key=lambda r: (
-        0 if str(r.get("code") or "").startswith(raw) else 1,
-        0 if str(r.get("name") or "").lower().startswith(raw) else 1,
-        str(r.get("code") or ""),
-    ))
-    out = ([exact] if exact else []) + hits
-    return {"query": q, "total": len(out), "rows": out[:limit],
-            "exact": exact.get("code") if exact else None,
-            "snapshot": sources.snapshot_info()}
+    stocks = []
+    try:
+        rows = sources.fetch_all_a_shares()
+    except SourceError:
+        rows = []
+    for r in rows:
+        if raw in str(r.get("code") or "") or raw in str(r.get("name") or "").lower():
+            stocks.append({
+                # 兜底也不能写死 sh —— 那正是"平安银行变成上证指数"的成因。
+                # 快照行现在自带 market，万一缺了就用同一套代码段规则现推。
+                "key": f"{r.get('market') or sources.market_of_code(str(r.get('code') or ''))}{r.get('code')}",
+                "code": r.get("code"),
+                "market": r.get("market") or sources.market_of_code(str(r.get("code") or "")),
+                "kind": KIND_STOCK, "name": r.get("name"),
+                "type_label": "股票", "price": r.get("price"),
+                "change_pct": r.get("change_pct"), "amount": r.get("amount"),
+                "turnover": r.get("turnover"), "pe": r.get("pe"),
+                "market_cap": r.get("market_cap"),
+                "industry": r.get("industry"), "price_label": "最新价",
+            })
+    stocks.sort(key=lambda r: (
+        0 if str(r["code"]).startswith(raw) else 1,
+        0 if str(r["name"] or "").lower().startswith(raw) else 1,
+        str(r["code"])))
+    if exact and exact.get("key"):
+        stocks = [r for r in stocks if r["key"] != exact["key"]]
+
+    # ---- 3) 基金名录 ----
+    fund_hits: list[dict] = []
+    try:
+        for h in funds.search_funds(t, limit):
+            fund_hits.append({
+                "key": h["key"], "code": h["code"], "market": h["market"],
+                "kind": h["kind"], "name": h["name"], "type_label": h["type"],
+                "price": None, "change_pct": None, "price_label": "净值",
+            })
+    except SourceError:
+        pass
+    if exact and exact.get("key"):
+        fund_hits = [r for r in fund_hits if r["key"] != exact["key"]]
+
+    merged = ([{**exact, "exact": True}] if exact else []) + stocks + fund_hits
+    return {
+        "query": q, "total": len(merged), "rows": merged[:limit],
+        "exact": exact.get("key") if exact else None,
+        "stocks": stocks[:limit], "funds": fund_hits[:limit],
+        "snapshot": sources.snapshot_info(),
+    }
 
 
 @app.get("/api/sectors")
@@ -328,7 +430,9 @@ def sectors(kind: str = Query("industry", pattern="^(industry|concept)$"),
 
 
 @app.get("/api/funds")
-def funds(limit: int = Query(20, ge=1, le=200)):
+def funds_list(limit: int = Query(20, ge=1, le=200)):
+    # 函数名不能叫 `funds` —— 那会把模块 `funds` 在 main 的命名空间里遮住，
+    # 于是 `funds.search_funds()` 变成 `'function' object has no attribute`（血证）。
     try:
         blk = sources.funds_block(limit)
         return {"rows": blk["rows"], "source": blk["source"],
@@ -651,36 +755,66 @@ class WatchAdd(BaseModel):
 
 @app.get("/api/watchlist")
 def watchlist_get():
+    """自选池。**股票、场内 ETF/LOF、场外基金同池**（统一 key 区分）。
+
+    价格口径按类别分开：场内外走报价，场外走最新净值 —— 两类都回
+    `price` / `change_pct` 两个同名字段，前端不用为基金写第二套渲染。
+    """
     conn = connect()
     try:
         recs = conn.execute(
-            "SELECT code, name, note, added_at, group_name FROM watchlist "
-            "ORDER BY added_at"
+            "SELECT code, market, kind, name, note, added_at, group_name "
+            "FROM watchlist ORDER BY added_at"
         ).fetchall()
     finally:
         conn.close()
-    codes = [r[0] for r in recs]
+
+    exch = [(r[0], r[1]) for r in recs if (r[1] or "sh") in ("sh", "sz", "bj")]
     quotes: dict[str, dict] = {}
     quote_error = None
     missing: list[str] = []
-    if codes:
+    if exch:
         try:
-            q = sources.fetch_quotes(codes)
+            q = sources.fetch_quotes([f"{m}{c}" for c, m in exch])
             quotes = {r["code"]: r for r in q["rows"]}
             missing = q["missing"]
         except SourceError as e:
             quote_error = str(e)
+
     rows = []
-    for r in recs:
-        q = quotes.get(r[0]) or {}
+    for code, market, kind, name, note, added_at, group in recs:
+        market = market or "sh"
+        kind = kind if kind and kind != "stock" else sources.classify_kind(code, market)
+        key = f"{market}{code}"
+        if market == "of":
+            try:
+                d = funds.otc_detail(code)
+                pts = d["nav"]["points"]
+                price = d["nav"]["latest"]
+                chg = pts[-1].get("ret") if pts else None
+                name = name or d.get("name")
+                live = True
+            except (SourceError, ValueError):
+                price, chg, live = None, None, False
+            rows.append({
+                "key": key, "code": code, "market": market, "kind": kind,
+                "name": name, "note": note, "added_at": added_at,
+                "group_name": group, "price": price, "change_pct": chg,
+                "change": None, "turnover": None, "volume_ratio": None,
+                "pe": None, "amount": None, "main_inflow": None,
+                "price_label": "净值", "quoted": live,
+            })
+            continue
+        q = quotes.get(code) or {}
         rows.append({
-            "code": r[0], "name": r[1] or q.get("name"), "note": r[2],
-            "added_at": r[3], "group_name": r[4],
-            "price": q.get("price"), "change_pct": q.get("change_pct"),
-            "change": q.get("change"), "turnover": q.get("turnover"),
-            "volume_ratio": q.get("volume_ratio"), "pe": q.get("pe"),
-            "amount": q.get("amount"), "main_inflow": q.get("main_inflow"),
-            "quoted": bool(q),
+            "key": key, "code": code, "market": market, "kind": kind,
+            "name": name or q.get("name"), "note": note, "added_at": added_at,
+            "group_name": group, "price": q.get("price"),
+            "change_pct": q.get("change_pct"), "change": q.get("change"),
+            "turnover": q.get("turnover"), "volume_ratio": q.get("volume_ratio"),
+            "pe": q.get("pe"), "amount": q.get("amount"),
+            "main_inflow": q.get("main_inflow"),
+            "price_label": "最新价", "quoted": bool(q),
         })
     return {"rows": rows, "quote_error": quote_error, "missing": missing,
             "as_of": _now_bj()}
@@ -688,36 +822,334 @@ def watchlist_get():
 
 @app.post("/api/watchlist")
 def watchlist_add(req: WatchAdd):
-    code, market = _sym(req.code)
+    """加自选。`code` 接受 `600519` / `sh600519` / `of000001` / 6 位基金代码。"""
+    raw = req.code.strip().lower()
+    kind_hint = None
+    if re.fullmatch(r"\d{6}", raw):
+        # 纯 6 位：先按场内查（股票/ETF/LOF 通吃），查不到再当基金
+        inst = sources.parse_instrument(raw)
+        try:
+            sources.fetch_quote(inst.code, inst.market)
+        except (SourceError, ValueError):
+            hits = [h for h in funds.search_funds(raw, 3) if h["code"] == raw]
+            if hits:
+                inst = sources.Instrument(hits[0]["code"], hits[0]["market"],
+                                          hits[0]["kind"])
+                kind_hint = hits[0]["kind"]
+    else:
+        try:
+            inst = sources.parse_instrument(raw)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+    kind = kind_hint or sources.classify_kind(inst.code, inst.market)
     name = None
     try:
-        name = sources.fetch_quote(code, market).get("name")
-    except SourceError:
-        pass  # 名称取不到就留空，不阻断入库（代码本身已校验）
+        name = _fund_or_quote_name(inst.code, inst.market, kind)
+    except (SourceError, ValueError):
+        pass      # 名称取不到就留空，不阻断入库（代码本身已校验）
     conn = connect()
     try:
         exists = conn.execute(
-            "SELECT count(*) FROM watchlist WHERE code=?", [code]).fetchone()[0]
+            "SELECT count(*) FROM watchlist WHERE code=? AND market=?",
+            [inst.code, inst.market]).fetchone()[0]
         if exists:
-            return {"ok": True, "code": code, "already": True}
+            return {"ok": True, "key": inst.key, "code": inst.code,
+                    "market": inst.market, "already": True}
         conn.execute(
-            "INSERT INTO watchlist (code, name, note, added_at, group_name)"
-            " VALUES (?,?,?,?,?)",
-            [code, name, req.note, _now_bj(), req.group_name],
+            "INSERT INTO watchlist (code, market, kind, name, note, added_at, group_name)"
+            " VALUES (?,?,?,?,?,?,?)",
+            [inst.code, inst.market, kind, name, req.note, _now_bj(), req.group_name],
         )
     finally:
         conn.close()
-    return {"ok": True, "code": code, "name": name, "already": False}
+    return {"ok": True, "key": inst.key, "code": inst.code, "market": inst.market,
+            "kind": kind, "name": name, "already": False}
 
 
-@app.delete("/api/watchlist/{code}")
-def watchlist_del(code: str):
-    c, _ = _sym(code)
+@app.delete("/api/watchlist/{key}")
+def watchlist_del(key: str):
+    try:
+        inst = sources.parse_instrument(key)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
     conn = connect()
     try:
-        n = conn.execute("DELETE FROM watchlist WHERE code=?", [c]).rowcount
+        n = conn.execute("DELETE FROM watchlist WHERE code=? AND market=?",
+                         [inst.code, inst.market]).rowcount
     finally:
         conn.close()
     if not n:
-        raise HTTPException(404, f"自选池里没有 {c}")
-    return {"ok": True, "code": c, "deleted": n}
+        raise HTTPException(404, f"自选池里没有 {key}")
+    return {"ok": True, "key": inst.key, "deleted": n}
+
+
+# ============================ 基金（场内 + 场外） ============================
+#
+# 为什么基金要**独立于个股**又共用一套指标：基金没有"分时竞价""龙虎榜"，
+# 但它的净值序列、回撤、夏普、阶段收益与个股是同一套算法（analytics.py）。
+# 所以这里只做"取数形状适配"，指标一律复用，避免同一个概念两处实现。
+
+@app.get("/api/fund/{key}")
+def fund_detail(key: str):
+    """基金详情。`key`：场外 `of000001`，场内 `sh510300` / `sz159915`。
+
+    场外只认显式 `of` 前缀（`000001` 会被当成平安银行），
+    这条规则写在 `sources.parse_instrument` 里，这里不重复判断。
+    """
+    try:
+        return funds.fund_detail(key)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+
+
+@app.get("/api/funds/rank")
+def fund_rank(
+    fund_type: str = Query("all", pattern="^(all|gp|hh|zq|zs|qdii|lof|etf)$"),
+    sort: str = Query("1nzf"),
+    order: str = Query("desc", pattern="^(desc|asc)$"),
+    page: int = Query(1, ge=1),
+    size: int = Query(50, ge=1, le=200),
+):
+    """基金排行。`fund_type`：all/gp 股票/hh 混合/zq 债券/zs 指数/qdii/lof/etf。"""
+    try:
+        rows = funds.fetch_rank(fund_type, sort, order, page, size)
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+    return {"fund_type": fund_type, "sort": sort, "order": order,
+            "page": page, "returned": len(rows), "rows": rows,
+            "as_of": _now_bj()}
+
+
+# ============================ 资金面 ============================
+
+@app.get("/api/flow/board")
+def flow_board(limit: int = Query(20, ge=1, le=50)):
+    """资金面总览：北向 / 龙虎榜 / 大宗交易 / 机构调研。
+
+    每个板块独立容错（`flow.flow_board` 内部 try），一块源挂了不影响其他块。
+    """
+    return flow.flow_board(limit)
+
+
+@app.get("/api/flow/stock/{symbol}")
+def flow_stock(symbol: str, days: int = Query(20, ge=5, le=60)):
+    """个股资金流（主力/超大单/大单/中单/小单，**单位元**）。
+
+    单位是元不是万元：前端用 `money()` 自动降成亿/万，
+    后端固定元才能让「主力净额」和「组合市值」这类数字同口径可比。
+    """
+    code, market = _sym(symbol)
+    try:
+        out = flow.stock_flow(code, market, days)
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+    # `code`/`symbol` 一并回出：前端和契约校验脚本都按 `code` 认标的，
+    # 缺了就只能靠调用方自己记住请求参数，多一个视图就多一处可能对不上。
+    return {"code": code, "symbol": f"{market}{code}", **out}
+
+
+@app.get("/api/flow/etf")
+def flow_etf():
+    """宽基 ETF 的价格/成交额变化 —— **大额申购痕迹的代理**，不是官方持仓。"""
+    try:
+        return flow.broad_etf_shares()
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+
+
+@app.get("/api/flow/holders/{symbol}")
+def flow_holders(symbol: str, size: int = Query(10, ge=3, le=20)):
+    """十大流通股东（含国家队席位标记）。
+
+    为什么必须单独开这个端点：`flow.major_holders` 早就写好了，但一直没接到
+    HTTP 上 —— 于是「资金面」页让用户"去个股页查十大股东"，而个股页里根本没这块。
+    数据在、能力在、入口不在，就是最典型的孤岛。这条端点 + 个股页的
+    「股东与国家队」面板才算把这条路径接通。
+
+    `end_date` 必须回传：定期报告口径**滞后一个季度**，不写清是哪一期，
+    用户会把三个月前的持仓当成最新披露。
+    """
+    code, market = _sym(symbol)
+    if market == sources.MARKET_OTC:
+        # 场外基金没有"十大流通股东"概念（只有基金份额持有人结构），
+        # 明确报错而不是回空表 —— 空表会被读成"这只没有机构持有"。
+        raise HTTPException(400, "场外基金没有十大流通股东，请查基金持仓")
+    try:
+        out = flow.major_holders(code, market, size)
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+    return {"code": code, "symbol": f"{market}{code}", **out}
+
+
+# ============================ 估值 / 股债性价比 ============================
+
+@app.get("/api/valuation/yield")
+def val_yield(days: int = Query(60, ge=1, le=500)):
+    """中美国债收益率曲线（含 10Y-2Y 期限利差、中美利差）。"""
+    try:
+        return valuation.bond_yield(days)
+    except valuation.ValuationError as e:
+        raise HTTPException(502, str(e)) from None
+
+
+@app.get("/api/valuation/indices")
+def val_indices(limit: int = Query(100, ge=1, le=300)):
+    """全部指数的估值分位分布 + 明细（低估在前）。"""
+    try:
+        return valuation.index_valuation_list(limit)
+    except valuation.ValuationError as e:
+        raise HTTPException(502, str(e)) from None
+
+
+@app.get("/api/valuation/index/{code}")
+def val_index(code: str):
+    try:
+        return valuation.index_valuation(code)
+    except valuation.ValuationError as e:
+        raise HTTPException(502, str(e)) from None
+
+
+@app.get("/api/valuation/spread")
+def val_spread():
+    """股债性价比：1/PE − 10Y 国债。"""
+    try:
+        return valuation.equity_bond_spread()
+    except valuation.ValuationError as e:
+        raise HTTPException(502, str(e)) from None
+
+
+@app.get("/api/valuation/stock/{symbol}")
+def val_stock(symbol: str, days: int = Query(1250, ge=250, le=3000)):
+    """个股 PE/PB 的自身历史分位（默认近 5 年）。"""
+    code, market = _sym(symbol)
+    try:
+        return valuation.stock_valuation(code, market, days)
+    except valuation.ValuationError as e:
+        raise HTTPException(502, str(e)) from None
+
+
+# ============================ 组合（持仓账本 + 评估） ============================
+
+class HoldingIn(BaseModel):
+    code: str
+    market: str = ""            # 留空则按代码前缀推断（6→sh, 0/3/1→sz）
+    kind: str = ""              # 留空则按代码段判定（stock/etf/lof/fund_otc）
+    shares: float = Field(..., gt=0)
+    cost: float = Field(..., ge=0)
+    name: str | None = None
+    note: str | None = None
+
+
+class PortfolioEvalReq(BaseModel):
+    """不落库的即时试算 —— 用户想"如果我这样配会怎样"时不必先记账。"""
+    holdings: list[HoldingIn]
+    days: int = Field(150, ge=60, le=500)
+
+
+def _norm_holding(h: HoldingIn) -> dict:
+    """把请求里的持仓标准化成 `{code, market, kind}`。
+
+    允许三种写法，前端从哪个入口过来都能直接用：
+      1. `{"code": "of000001"}`          —— 搜索/详情页拿到的 key
+      2. `{"code": "000001", "kind": "fund_otc"}` —— 显式类别（自动补 of 前缀）
+      3. `{"code": "600519"}`            —— 纯代码，按前缀推断市场
+    """
+    raw = h.code.strip().lower()
+    if h.market:
+        code = raw[-6:]
+        return {"code": code, "market": h.market,
+                "kind": h.kind or sources.classify_kind(code, h.market),
+                "shares": h.shares, "cost": h.cost, "name": h.name}
+    if h.kind == KIND_FUND_OTC and not raw.startswith("of"):
+        raw = "of" + raw[-6:]
+    inst = sources.parse_instrument(raw)
+    return {"code": inst.code, "market": inst.market,
+            "kind": h.kind or inst.kind, "shares": h.shares, "cost": h.cost,
+            "name": h.name}
+
+
+@app.post("/api/portfolio/evaluate")
+def portfolio_evaluate(req: PortfolioEvalReq):
+    """即时评估一组持仓（不落库）。混合股票/ETF/场外基金。"""
+    hs = [_norm_holding(h) for h in req.holdings]
+    try:
+        out = portfolio.evaluate(hs, days=req.days)
+    except (SourceError, ValueError) as e:
+        raise HTTPException(502, str(e)) from None
+    try:
+        out["valuation"] = valuation.portfolio_valuation(out["positions"])
+    except valuation.ValuationError as e:
+        out["valuation"] = {"error": str(e)}
+    return out
+
+
+@app.get("/api/portfolio")
+def portfolio_get(days: int = Query(150, ge=60, le=500)):
+    """读本地持仓账本并评估。账本是本机的，不外传。"""
+    conn = connect()
+    try:
+        recs = conn.execute(
+            "SELECT code, market, kind, name, shares, cost, note, updated_at "
+            "FROM portfolio ORDER BY updated_at"
+        ).fetchall()
+    finally:
+        conn.close()
+    hs = [{"code": r[0], "market": r[1], "kind": r[2], "name": r[3],
+           "shares": r[4], "cost": r[5]} for r in recs]
+    out = portfolio.evaluate(hs, days=days)
+    try:
+        out["valuation"] = valuation.portfolio_valuation(out["positions"])
+    except valuation.ValuationError as e:
+        out["valuation"] = {"error": str(e)}
+    out["holdings_count"] = len(hs)
+    return out
+
+
+@app.post("/api/portfolio")
+def portfolio_upsert(h: HoldingIn):
+    """新增/修改一条持仓（按 code+market 覆盖）。"""
+    d = _norm_holding(h)
+    try:
+        doc = _fund_or_quote_name(d["code"], d["market"], d["kind"])
+    except (SourceError, ValueError):
+        doc = None       # 名称取不到不阻断入库，代码本身已校验
+    conn = connect()
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO portfolio "
+            "(code, market, kind, name, shares, cost, note, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            [d["code"], d["market"], d["kind"], h.name or doc,
+             h.shares, h.cost, h.note, _now_bj()],
+        )
+    finally:
+        conn.close()
+    return {"ok": True, **d, "name": h.name or doc}
+
+
+@app.delete("/api/portfolio/{key}")
+def portfolio_del(key: str):
+    try:
+        inst = sources.parse_instrument(key)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    conn = connect()
+    try:
+        n = conn.execute("DELETE FROM portfolio WHERE code=? AND market=?",
+                         [inst.code, inst.market]).rowcount
+    finally:
+        conn.close()
+    if not n:
+        raise HTTPException(404, f"持仓里没有 {key}")
+    return {"ok": True, "key": inst.key, "deleted": n}
+
+
+def _fund_or_quote_name(code: str, market: str, kind: str) -> str | None:
+    """统一取名称：场外基金走名录（便宜），其余走报价/批量元信息。"""
+    if kind == "fund_otc" or market == "of":
+        rows = funds.search_funds(code, 1)
+        return rows[0]["name"] if rows and rows[0]["code"] == code else None
+    meta = sources.fetch_meta_batch([(code, market)])
+    return (meta.get(f"{market}{code}") or {}).get("name")

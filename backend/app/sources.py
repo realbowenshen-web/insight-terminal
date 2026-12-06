@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
@@ -24,6 +25,57 @@ class SourceError(Exception):
     def __init__(self, source: str, reason: str):
         self.source = source
         super().__init__(f"[{source}] {reason}")
+
+
+def _clean_name(name: Any) -> str | None:
+    """去掉东财名称里的**对齐用空格**。
+
+    东财 `f14` 会把三位/四字股票名用空格补齐（实测 `000858` 回 `"五 粮 液"`），
+    直接上屏就是"五 粮 液"，看着像排版坏了。A 股与基金名称里没有合法的
+    半角空格，所以整串去空格是安全的 —— 但只对中文名称做，保留英文缩写间的空格。
+    """
+    if not name:
+        return None
+    s = str(name).strip()
+    if not s:
+        return None
+    if any("\u4e00" <= ch <= "\u9fff" for ch in s):
+        return s.replace(" ", "").replace("\u3000", "")
+    return s
+
+
+def market_of_code(code: str) -> str:
+    """按 6 位代码推断所属市场 —— **直接委托 `parse_symbol`，不另写一份规则**。
+
+    🔴 为什么必须有：全市场快照（东财 clist / 新浪 hq_node）都**不回市场字段**，
+    下游若默认 `sh`，平安银行 000001 就会变成 `sh000001` —— 用户点进去看到的是
+    上证指数（血证 2026-12-06，与日K缓存那次是同一类错误的不同落点）。
+
+    🔴 为什么是委托而不是复制：本函数早先自己写了一份前缀表，结果漏了「5 开头
+    是上海」（ETF 510300 被判成 sz）—— 同一天里 `parse_symbol` 是对的、
+    这个函数是错的，两个真相。测试里 `test_market_of_code_matches_parse_symbol`
+    用同一张对照表钉死两者一致。
+    """
+    return parse_symbol((code or "").strip())[1]
+
+
+def market_of_fund_code(code: str) -> str | None:
+    """场内基金代码 → `sh` / `sz`；**不在场内就回 None**（即场外）。
+
+    🔴 为什么不能复用 `market_of_code`：那个函数默认落在 `sz`，
+    而 5 开头的 ETF（510300）在**上海**。基金代码段是硬规则，与股票前缀不同。
+    名录（fundcode_search）把场内 ETF/LOF 与场外基金混在一张表里，
+    所以这一层判定必须是**唯一入口**，前端不再自己猜 —— 猜错就是
+    "点进 510300 却去查了 pingzhongdata 拿不到净值"。
+    """
+    c = (code or "").strip()
+    if c.startswith("159"):
+        return "sz"
+    if c.startswith(("50", "51", "52", "56", "58")):
+        return "sh"
+    if c.startswith(("16", "18")):
+        return "sz"
+    return None
 
 
 def _num(s: Any) -> float | None:
@@ -79,14 +131,114 @@ def _get_json(url: str, params: dict, source: str) -> dict:
     return data
 
 
-# ---------- 代码解析 ----------
+# ---------- 代码解析 / 统一标的模型 ----------
+
+#: 标的类别。**这是全平台的统一口径**，选股、选基、组合、自选、搜索都认它。
+KIND_STOCK = "stock"
+KIND_ETF = "etf"
+KIND_LOF = "lof"
+KIND_INDEX = "index"
+KIND_FUND_OTC = "fund_otc"
+
+#: 场外基金的"市场"代号。刻意不用 sh/sz —— 场外基金没有交易所，
+#: 借一个不存在的市场名当命名空间，才能让 `of000001`（华夏成长混合）
+#: 与 `sz000001`（平安银行）、`sh000001`（上证指数）三者互不覆盖。
+MARKET_OTC = "of"
+
+
+@dataclass(frozen=True)
+class Instrument:
+    """一个可唯一标识的标的。
+
+    为什么要有这个类型：本项目里"6 位代码"根本不唯一 ——
+    000001 同时是上证指数(sh)、平安银行(sz)、华夏成长混合(of)。
+    过去只用 (code, market) 靠 market 区分，一旦有人拿 code 单独当键
+    就会互相覆盖（血证：K线缓存把上证和平安银行存成一条）。
+    有了 Instrument，任何跨模块传递都必须带上 market，编译器/测试能盯住。
+    """
+    code: str
+    market: str
+    kind: str
+
+    @property
+    def key(self) -> str:
+        """规范化唯一键：sh600519 / sz000001 / of000001。"""
+        return f"{self.market}{self.code}"
+
+    @property
+    def is_fund(self) -> bool:
+        return self.kind in (KIND_ETF, KIND_LOF, KIND_FUND_OTC)
+
+    @property
+    def is_on_exchange(self) -> bool:
+        """是否有交易所行情（场外基金没有，只有日终净值）。"""
+        return self.market in ("sh", "sz", "bj")
+
+
+def classify_kind(code: str, market: str) -> str:
+    """按代码段判类别。**判不准的一律当股票**，宁可保守也不虚构类别。
+
+    指数的判定边界（早先这里写"指数无法从代码段推断"，是错的 —— 只能说不完全能，
+    但这两个区段是**无歧义**的）：
+      - `sh000xxx` 全是沪市指数（000001 上证综指、000300 沪深300、000905 中证500）；
+        沪市没有 000 开头的股票（个股是 600/601/603/605/688/689）。
+      - `sz399xxx` 全是深市指数（399001 深证成指、399006 创业板指）。
+    这两条不加的后果很具体：搜索 `sh000001` 时结果标"股票"，用户以为是某只票；
+    自选池里上证指数也挂在"股票"分组 —— 类别字段错了，界面就会说错话。
+    """
+    if market == MARKET_OTC:
+        return KIND_FUND_OTC
+    if market == "sh":
+        if code.startswith("000"):
+            return KIND_INDEX
+        # 51x/56x/58x = 沪市 ETF（510300 沪深300ETF、588000 科创50ETF）
+        if code.startswith(("51", "56", "58")):
+            return KIND_ETF
+        # 50x = 沪市 LOF（500/501/502/505/506）
+        if code.startswith(("50", "52")):
+            return KIND_LOF
+    if market == "sz":
+        if code.startswith("399"):
+            return KIND_INDEX
+        # 159 = 深市 ETF
+        if code.startswith("159"):
+            return KIND_ETF
+        # 16x/18x = 深市 LOF
+        if code.startswith(("16", "18")):
+            return KIND_LOF
+    return KIND_STOCK
+
+
+def parse_instrument(raw: str) -> Instrument:
+    """解析成 Instrument。支持 `of000001`（场外基金）、`sh600519`、`510300`。"""
+    s = raw.strip().lower()
+    m = re.fullmatch(r"(of|sh|sz|bj)?(\d{6})", s)
+    if not m:
+        raise ValueError(
+            f"无法识别的代码: {raw!r}（支持 6 位数字，或 sh/sz/bj 交易所前缀，"
+            f"或 of 前缀表示场外基金，如 of000001）"
+        )
+    pfx, code = m.group(1), m.group(2)
+    if pfx == MARKET_OTC:
+        # 场外基金只认显式前缀 —— 绝不能让 `000001` 默认落成场外基金，
+        # 那会把"平安银行"变成"华夏成长混合"，是最坏的一类静默错误。
+        return Instrument(code, MARKET_OTC, KIND_FUND_OTC)
+    _, market = parse_symbol(f"{pfx}{code}" if pfx else code)
+    return Instrument(code, market, classify_kind(code, market))
+
 
 def parse_symbol(raw: str) -> tuple[str, str]:
-    """'sh600519'/'600519'/'sz000001'/'510300' -> (code, market)。不认识就报错，不猜。"""
+    """'sh600519'/'600519'/'sz000001'/'510300'/'of000001' -> (code, market)。
+
+    不认识就报错，不猜。
+    """
     s = raw.strip().lower()
-    m = re.fullmatch(r"(sh|sz|bj)?(\d{6})", s)
+    m = re.fullmatch(r"(of|sh|sz|bj)?(\d{6})", s)
     if not m:
-        raise ValueError(f"无法识别的代码: {raw!r}（支持 6 位数字或 sh/sz/bj 前缀）")
+        raise ValueError(
+            f"无法识别的代码: {raw!r}（支持 6 位数字、sh/sz/bj 交易所前缀，"
+            f"或 of 前缀表示场外基金）"
+        )
     pfx, code = m.group(1), m.group(2)
     if pfx:
         return code, pfx
@@ -114,7 +266,7 @@ def parse_symbol(raw: str) -> tuple[str, str]:
         return code, "sz"
     if code[0] in "48":
         return code, "bj"
-    raise ValueError(f"无法推断市场前缀: {code}（请带 sh/sz/bj 前缀）")
+    raise ValueError(f"无法推断市场前缀: {code}（请带 sh/sz/bj 或 of 前缀）")
 
 
 def to_secid(code: str, market: str) -> str:
@@ -276,12 +428,129 @@ def fetch_minute(code: str, market: str) -> list[dict]:
     return out
 
 
-def fetch_quote(code: str, market: str) -> dict:
-    """单只实时报价。
+def fetch_quote_sina(code: str, market: str) -> dict:
+    """新浪实时报价 —— 东财 push2 被拒时的兜底。
 
-    **必须带 fltt=2**：不带时东财返回 ×100 的整数（f170=189 表示 1.89%），
+    为什么必须补：2026-12-06 实测东财 `push2` 与 `push2his` 同时段
+    RemoteDisconnected，此时个股页/基金页**连名称都拿不到**（界面显示
+    `sh510300` 这种代码串），用户以为平台只支持股票不支持基金。
+    报价是最高频的调用，不能只有一家。
+
+    注意：新浪返回 **GBK** 编码 + `var hq_str_xxx="..."` 文本，不是 JSON。
+    """
+    sym = f"{market}{code}"
+    r = _http_get(
+        "https://hq.sinajs.cn/",
+        {"list": sym},
+        timeout=8,
+        headers={"Referer": "https://finance.sina.com.cn/"},
+    )
+    if r.status_code != 200:
+        raise SourceError("sina", f"HTTP {r.status_code}")
+    text = r.content.decode("gbk", errors="replace")
+    m = re.search(r'"([^"]*)"', text)
+    if not m or not m.group(1):
+        raise SourceError("sina", "报价为空")
+    p = m.group(1).split(",")
+    if len(p) < 10:
+        raise SourceError("sina", f"字段不足({len(p)})")
+
+    def g(i):
+        return _num(p[i]) if len(p) > i else None
+
+    price, prev = g(3), g(2)
+    change = None if price is None or prev is None else round(price - prev, 3)
+    # 涨跌幅保留 2 位：源给的是原始浮点，直接上屏会出现 1.8855218855218854%
+    pct = None if change is None or not prev else round(change / prev * 100, 2)
+    return {
+        "code": code, "name": _clean_name(p[0]),
+        "price": price, "high": g(4), "low": g(5), "open": g(1),
+        "prev_close": prev,
+        "volume": g(8), "amount": g(9),
+        # 该源不提供这些 —— 缺失就是缺失，不补 0
+        "volume_ratio": None, "turnover": None,
+        "change": change, "change_pct": pct,
+        "pe": None, "pb": None, "market_cap": None, "float_cap": None,
+        "industry": None, "region": None,
+    }
+
+
+def fetch_quote(code: str, market: str) -> dict:
+    """单只实时报价：东财 → 新浪。
+
+    **东财必须带 fltt=2**：不带时返回 ×100 的整数（f170=189 表示 1.89%），
     直接当百分数用会把 1.89% 显示成 189%（血证）。
     """
+    try:
+        return _fetch_quote_em(code, market)
+    except SourceError as e1:
+        try:
+            q = fetch_quote_sina(code, market)
+            q["source"] = "sina"
+            q["note"] = f"东财报价不可用（{e1}），已切新浪；量比/换手/PE 不提供"
+            return q
+        except SourceError as e2:
+            raise SourceError("all", f"{e1}；{e2}") from None
+
+
+#: 名称/行业的内存缓存：`{secid: {"name":…, "industry":…, "at": ts}}`。
+#: 为什么必须有：东财 `stock/get` 与 `ulist.np/get` 是**不同端点**，
+#: 2026-12-06 实测 `stock/get` 整段 RemoteDisconnected 时 `ulist` 仍可用 ——
+#: 而行业暴露、组合行业桶、个股页"所属行业"都依赖它。缓存 10 分钟，
+#: 让一次组合评估里 N 只票只打一次批量接口。
+_META_CACHE: dict[str, dict] = {}
+_META_TTL = 600
+
+
+def fetch_meta_batch(items: list[tuple[str, str]]) -> dict[str, dict]:
+    """批量取「名称 + 所属行业」。`items` 为 `[(code, market)]`，返回 `{key: {…}}`。
+
+    数据源用东财 `ulist.np/get`（一次可传上百个 secid），**不用 `stock/get`**：
+    后者是单只接口且更容易被拒（东财按端点拒绝，不是按 host）。
+    取不到就返回空 dict —— 调用方据此把行业标"未知"，绝不编造。
+    """
+    out: dict[str, dict] = {}
+    todo: list[tuple[str, str]] = []
+    now = time.time()
+    for code, market in items:
+        if market not in ("sh", "sz", "bj"):
+            continue
+        sid = to_secid(code, market)
+        c = _META_CACHE.get(sid)
+        if c and now - c.get("at", 0) < _META_TTL:
+            out[f"{market}{code}"] = {k: v for k, v in c.items() if k != "at"}
+        else:
+            todo.append((code, market))
+    if not todo:
+        return out
+    secids = ",".join(to_secid(c, m) for c, m in todo[:100])
+    try:
+        data = _get_json(
+            "https://push2.eastmoney.com/api/qt/ulist.np/get",
+            {"fltt": 2, "secids": secids, "fields": "f12,f14,f100"},
+            "eastmoney",
+        )
+    except SourceError:
+        return out
+    diff = ((data.get("data") or {}).get("diff")) or []
+    # 有的版本回 list，有的回 {"0": {...}} —— 两种都接住
+    rows = list(diff.values()) if isinstance(diff, dict) else diff
+    by_code = {}
+    for r in rows:
+        code = str(r.get("f12") or "")
+        if code:
+            by_code[code] = {"name": _clean_name(r.get("f14")),
+                             "industry": (r.get("f100") or None) or None}
+    for code, market in todo:
+        meta = by_code.get(code)
+        if not meta:
+            continue
+        _META_CACHE[to_secid(code, market)] = {**meta, "at": now}
+        out[f"{market}{code}"] = meta
+    return out
+
+
+def _fetch_quote_em(code: str, market: str) -> dict:
     data = _get_json(
         "https://push2.eastmoney.com/api/qt/stock/get",
         {"secid": to_secid(code, market), "fltt": 2, "invt": 2,
@@ -294,7 +563,7 @@ def fetch_quote(code: str, market: str) -> dict:
         raise SourceError("eastmoney", "报价为空")
 
     return {
-        "code": d.get("f57"), "name": d.get("f58"),
+        "code": d.get("f57"), "name": _clean_name(d.get("f58")),
         "price": _num(d.get("f43")), "high": _num(d.get("f44")),
         "low": _num(d.get("f45")), "open": _num(d.get("f46")),
         "prev_close": _num(d.get("f60")),
@@ -304,6 +573,7 @@ def fetch_quote(code: str, market: str) -> dict:
         "pe": _num(d.get("f162")), "pb": _num(d.get("f167")),
         "market_cap": _num(d.get("f116")), "float_cap": _num(d.get("f117")),
         "industry": d.get("f127"), "region": d.get("f102"),
+        "source": "eastmoney", "note": None,
     }
 
 
@@ -333,6 +603,7 @@ def fetch_market_list(page: int = 1, page_size: int = 100, fs: str = FS_ALL_A,
     for x in diff:
         rows.append({
             "code": x.get("f12"), "name": x.get("f14"),
+            "market": market_of_code(str(x.get("f12") or "")),
             "price": _num(x.get("f2")), "change_pct": _num(x.get("f3")),
             "change": _num(x.get("f4")), "volume": _num(x.get("f5")),
             "amount": _num(x.get("f6")), "amplitude": _num(x.get("f7")),
@@ -431,8 +702,11 @@ def _sina_row(x: dict) -> dict:
     pct = _num(x.get("changepercent"))
     # 停牌股新浪给 trade=0 / 涨跌 0，会污染涨跌家数 ⇒ 按"无有效报价"处理
     halted = price is None or price == 0
+    sym = str(x.get("symbol") or "").strip().lower()
+    code = str(x.get("code") or "").strip()
     return {
-        "code": str(x.get("code") or "").strip(), "name": x.get("name"),
+        "code": code, "name": x.get("name"),
+        "market": sym[:2] if sym[:2] in ("sh", "sz", "bj") else market_of_code(code),
         "price": None if halted else price,
         "change_pct": None if halted else pct,
         "change": None if halted else _num(x.get("pricechange")),
@@ -663,7 +937,12 @@ def _funds_eastmoney(limit: int, sort_field: str) -> list[dict]:
     )
     out = []
     for x in (data.get("data") or {}).get("diff") or []:
-        out.append({"code": x.get("f12"), "name": x.get("f14"),
+        code = str(x.get("f12") or "")
+        mk = market_of_fund_code(code)
+        out.append({"code": code, "name": _clean_name(x.get("f14")),
+                    # 行集自带 market/kind：前端点一行直接跳基金页，
+                    # 不必自己按前缀猜（猜错就会把 510300 当成场外去查净值）。
+                    "market": mk, "kind": classify_kind(code, mk or MARKET_OTC),
                     "price": _num(x.get("f2")), "change_pct": _num(x.get("f3")),
                     "change": _num(x.get("f4")), "volume": _num(x.get("f5")),
                     "amount": _num(x.get("f6")), "high": _num(x.get("f15")),
@@ -692,7 +971,10 @@ def _funds_sina(limit: int) -> list[dict]:
         price = _num(x.get("trade"))
         if not price:
             continue
-        out.append({"code": x.get("code"), "name": x.get("name"),
+        code = str(x.get("code") or "")
+        mk = market_of_fund_code(code)
+        out.append({"code": code, "name": _clean_name(x.get("name")),
+                    "market": mk, "kind": classify_kind(code, mk or MARKET_OTC),
                     "price": price, "change_pct": _num(x.get("changepercent")),
                     "change": _num(x.get("pricechange")), "volume": _num(x.get("volume")),
                     "amount": _num(x.get("amount")), "high": _num(x.get("high")),

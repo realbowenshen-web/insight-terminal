@@ -22,17 +22,27 @@ from app.main import app  # noqa: E402
 def test_migrate_creates_tables_and_is_idempotent():
     conn = connect()
     try:
-        # 0001 日K/元数据，0002 自选池/回测记录，0003 日K缓存加 market —— 新增迁移必须同步这里
-        assert migrate(conn) == [1, 2, 3]
+        # 0001 日K/元数据，0002 自选池/回测记录，0003 日K缓存加 market，
+        # 0004 组合持仓，0005 自选池加 market/kind —— 新增迁移必须同步这里
+        assert migrate(conn) == [1, 2, 3, 4, 5]
         assert migrate(conn) == []  # 幂等
         cols = {r[1] for r in conn.execute(
             "PRAGMA table_info('kline_daily')").fetchall()}
         # market 必须在：上证 000001 与平安银行 000001 靠它区分（见 0003 迁移注释）
         assert {"symbol", "market", "date", "open", "close", "source", "fqt"} <= cols
         t2 = {r[1] for r in conn.execute("PRAGMA table_info('watchlist')").fetchall()}
-        assert {"code", "name", "note", "added_at", "group_name"} <= t2
+        # kind 必须在：股票 / 场内 ETF/LOF / 场外基金同池，靠 kind 分流渲染与跳转
+        assert {"code", "market", "kind", "name", "note", "added_at",
+                "group_name"} <= t2
         t3 = {r[1] for r in conn.execute("PRAGMA table_info('backtest_runs')").fetchall()}
         assert {"code", "strategy", "stats_json", "oos_json"} <= t3
+        t4 = {r[1] for r in conn.execute("PRAGMA table_info('portfolio')").fetchall()}
+        assert {"code", "market", "kind", "shares", "cost"} <= t4
+        # 双主键必须在：(code, market) 才能让 sh000001 / sz000001 / of000001 并存
+        for tbl in ("watchlist", "portfolio"):
+            pk = [r[1] for r in conn.execute(f"PRAGMA table_info('{tbl}')").fetchall()
+                  if r[5]]      # pragma col 5 = pk 序号
+            assert set(pk) == {"code", "market"}, f"{tbl} 主键应含 market，实际 {pk}"
     finally:
         conn.close()
     assert db_path().exists()

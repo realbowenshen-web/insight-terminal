@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type SnapshotRow } from "./api";
+import { api, type SearchHit } from "./api";
 import { OverviewView } from "./views/Overview";
 import { WatchlistView } from "./views/Watchlist";
 import { StockView } from "./views/StockView";
@@ -7,17 +7,28 @@ import { ScannerView } from "./views/Scanner";
 import { BacktestView } from "./views/Backtest";
 import { TimingView } from "./views/Timing";
 import { DiagnosticsView } from "./views/Diagnostics";
+import { FundView } from "./views/Fund";
+import { PortfolioView } from "./views/Portfolio";
+import { FlowView } from "./views/Flow";
+import { ValuationView } from "./views/Valuation";
 
-type ViewKey = "overview" | "watchlist" | "stock" | "scanner" | "backtest" | "timing" | "diag";
+type ViewKey =
+  | "overview" | "watchlist" | "stock" | "fund" | "portfolio"
+  | "flow" | "valuation" | "scanner" | "backtest" | "timing" | "diag";
 
-const NAV: { key: ViewKey; label: string; hint: string; icon: string }[] = [
-  { key: "overview", label: "市场总览", hint: "指数 / 情绪 / 板块 / 榜单", icon: "M3 3h7v7H3zM14 3h7v4h-7zM14 10h7v11h-7zM3 13h7v8H3z" },
-  { key: "watchlist", label: "自选池", hint: "盯自己的票", icon: "M12 3l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L12 17l-5.6 3.2 1.3-6.3L3 9.6l6.3-.7z" },
-  { key: "stock", label: "个股详情", hint: "K线 / 指标 / 信号", icon: "M4 19V9m4 10V5m4 14v-7m4 7V8m4 11v-4" },
-  { key: "scanner", label: "选股器", hint: "条件筛选 + 形态确认", icon: "M3 5h18l-7 8v6l-4 2v-8z" },
-  { key: "backtest", label: "策略回测", hint: "A股约束 + 样本外", icon: "M3 12a9 9 0 1 1 3 6.7M3 12l4 3M12 7v5l3 2" },
-  { key: "timing", label: "择时", hint: "情绪温度 / 多策略", icon: "M12 21a9 9 0 1 1 9-9M12 12l5-5" },
-  { key: "diag", label: "诊断", hint: "数据源 / 版本 / 边界", icon: "M12 8v5m0 3.5v.5M10.3 3.9L2.6 17a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" },
+/** 分组导航：13 个平铺项会让用户找不到东西，按"看市场 / 管钱 / 找机会 / 工具"分开。 */
+const NAV: { key: ViewKey; label: string; hint: string; icon: string; group?: string }[] = [
+  { key: "overview", label: "市场总览", hint: "指数 / 情绪 / 板块 / 估值", icon: "M3 3h7v7H3zM14 3h7v4h-7zM14 10h7v11h-7zM3 13h7v8H3z", group: "看市场" },
+  { key: "valuation", label: "估值与性价比", hint: "PE 分位 / 股债性价比", icon: "M3 17l6-6 4 4 7-7M14 8h7v7", group: "看市场" },
+  { key: "flow", label: "资金面", hint: "北向 / 龙虎榜 / 大宗 / 调研", icon: "M12 2v20M17 6l-5-4-5 4M7 18l5 4 5-4", group: "看市场" },
+  { key: "watchlist", label: "自选池", hint: "股票 + 基金同池", icon: "M12 3l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L12 17l-5.6 3.2 1.3-6.3L3 9.6l6.3-.7z", group: "管钱" },
+  { key: "portfolio", label: "我的组合", hint: "盈亏 / 集中度 / 相关性", icon: "M4 7h16v13H4zM8 7V4h8v3M4 12h16", group: "管钱" },
+  { key: "fund", label: "基金", hint: "场内 ETF/LOF + 场外", icon: "M3 19h18M6 19V9m5 10V5m5 14v-7", group: "管钱" },
+  { key: "stock", label: "个股详情", hint: "K线 / 指标 / 资金 / 估值", icon: "M4 19V9m4 10V5m4 14v-7m4 7V8m4 11v-4", group: "找机会" },
+  { key: "scanner", label: "选股器", hint: "条件筛选 + 形态确认", icon: "M3 5h18l-7 8v6l-4 2v-8z", group: "找机会" },
+  { key: "backtest", label: "策略回测", hint: "A股约束 + 样本外", icon: "M3 12a9 9 0 1 1 3 6.7M3 12l4 3M12 7v5l3 2", group: "找机会" },
+  { key: "timing", label: "择时", hint: "情绪温度 / 多策略", icon: "M12 21a9 9 0 1 1 9-9M12 12l5-5", group: "找机会" },
+  { key: "diag", label: "诊断", hint: "数据源 / 版本 / 边界", icon: "M12 8v5m0 3.5v.5M10.3 3.9L2.6 17a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z", group: "工具" },
 ];
 
 function Icon({ d }: { d: string }) {
@@ -122,14 +133,16 @@ export default function App() {
     return {
       view: (v && NAV.some((n) => n.key === v) ? v : "overview") as ViewKey,
       symbol: p.get("symbol") || "600519",
+      fund: p.get("fund") || null,
     };
   })();
   const [view, setView] = useState<ViewKey>(boot.view);
   const [symbol, setSymbol] = useState(boot.symbol);
+  const [fundKey, setFundKey] = useState<string | null>(boot.fund);
   const [toast, setToast] = useState<{ text: string; tone: "ok" | "warn" } | null>(null);
 
   const [q, setQ] = useState("");
-  const [hits, setHits] = useState<SnapshotRow[]>([]);
+  const [hits, setHits] = useState<SearchHit[]>([]);
   const [openSearch, setOpenSearch] = useState(false);
   const [appVersion, setAppVersion] = useState<string | null>(null);
 
@@ -152,6 +165,21 @@ export default function App() {
     setQ("");
     setHits([]);
     setOpenSearch(false);
+  };
+
+  /** 基金与个股是**两个详情页**（一个看净值/经理/持仓，一个看K线/指标/信号），
+   *  但入口只有一个：搜索结果里的 `kind` 决定去哪。用户不必知道这个区别。 */
+  const goFund = (key: string) => {
+    setFundKey(key);
+    setView("fund");
+    setQ("");
+    setHits([]);
+    setOpenSearch(false);
+  };
+
+  const goHit = (h: SearchHit) => {
+    if (h.kind === "fund_otc" || h.kind === "etf" || h.kind === "lof") goFund(h.key);
+    else goStock(h.key);
   };
 
   // 搜索防抖：1 个字符起搜，避免每敲一下就拉全市场
@@ -182,16 +210,20 @@ export default function App() {
         </div>
 
         <nav className="nav">
-          {NAV.map((n) => (
-            <button
-              key={n.key}
-              className={view === n.key ? "nav-item active" : "nav-item"}
-              onClick={() => setView(n.key)}
-              title={n.hint}
-            >
-              <Icon d={n.icon} />
-              <span>{n.label}</span>
-            </button>
+          {NAV.map((n, i) => (
+            <div key={n.key}>
+              {n.group && n.group !== NAV[i - 1]?.group ? (
+                <div className="nav-group">{n.group}</div>
+              ) : null}
+              <button
+                className={view === n.key ? "nav-item active" : "nav-item"}
+                onClick={() => setView(n.key)}
+                title={n.hint}
+              >
+                <Icon d={n.icon} />
+                <span>{n.label}</span>
+              </button>
+            </div>
           ))}
         </nav>
 
@@ -210,35 +242,43 @@ export default function App() {
             <input
               className="search"
               value={q}
-              placeholder="搜索代码或名称，回车直达（如 600519 / 茅台 / 510300）"
+              placeholder="搜股票、ETF、场外基金（600519 / 茅台 / 510300 / 创新药 / of000001）"
               onChange={(e) => setQ(e.target.value)}
               onFocus={() => hits.length && setOpenSearch(true)}
               onBlur={() => window.setTimeout(() => setOpenSearch(false), 150)}
               onKeyDown={(e) => {
                 if (e.key !== "Enter") return;
                 const t = q.trim();
-                if (/^(\d{6}|(sh|sz|bj)\d{6})$/i.test(t)) goStock(t);
-                else if (hits[0]) goStock(hits[0].code);
+                if (/^(of|sh|sz|bj)\d{6}$/i.test(t)) {
+                  // 带前缀的一律按统一 key 处理：of 走基金，sh/sz 走个股页
+                  if (t.toLowerCase().startsWith("of")) goFund(t.toLowerCase());
+                  else goStock(t);
+                } else if (/^\d{6}$/.test(t)) {
+                  goStock(t);   // 纯 6 位默认当股票/场内，找不到可点下拉里的基金
+                } else if (hits[0]) goHit(hits[0]);
               }}
             />
             {openSearch && hits.length ? (
               <div className="search-drop">
                 {hits.map((h) => (
-                  <button key={h.code} className="search-hit" onMouseDown={() => goStock(h.code)}>
-                    <span className="hit-name">{h.name}</span>
+                  <button key={h.key} className="search-hit" onMouseDown={() => goHit(h)}>
+                    <span className="hit-name">
+                      {h.name}
+                      <span className="hit-kind">{h.type_label}</span>
+                    </span>
                     <span className="hit-code">{h.code}</span>
                     <span className={`hit-pct ${(h.change_pct ?? 0) >= 0 ? "up" : "down"}`}>
                       {h.change_pct === null ? "—"
                         : `${h.change_pct > 0 ? "+" : ""}${h.change_pct.toFixed(2)}%`}
                     </span>
-                    <span className="hit-price">{h.price === null ? "—" : h.price.toFixed(2)}</span>
+                    <span className="hit-price">{h.price === null ? "—" : h.price.toFixed(3)}</span>
                   </button>
                 ))}
               </div>
             ) : null}
             {openSearch && !hits.length && q.trim() ? (
               <div className="search-drop">
-                <div className="search-empty">没有匹配" {q} "的股票</div>
+                <div className="search-empty">没有匹配「{q}」的股票或基金</div>
               </div>
             ) : null}
           </div>
@@ -254,12 +294,26 @@ export default function App() {
         </header>
 
         <main className="content">
-          {view === "overview" ? <OverviewView onPick={goStock} /> : null}
-          {view === "watchlist" ? <WatchlistView onPick={goStock} notify={notify} /> : null}
+          {view === "overview" ? (
+            <OverviewView onPick={goStock} onPickFund={goFund}
+              onGoto={(v) => setView(v)} />
+          ) : null}
+          {view === "watchlist" ? (
+            <WatchlistView onPick={goStock} onPickFund={goFund} notify={notify} />
+          ) : null}
+          {view === "portfolio" ? (
+            <PortfolioView onPick={goStock} onPickFund={goFund} notify={notify} />
+          ) : null}
+          {view === "fund" ? (
+            <FundView fundKey={fundKey} onPickFund={goFund} onPick={goStock} notify={notify} />
+          ) : null}
+          {view === "flow" ? <FlowView onPick={goStock} /> : null}
+          {view === "valuation" ? <ValuationView /> : null}
           {view === "stock" ? (
             <StockView
               symbol={symbol}
               onPick={goStock}
+              onPickFund={goFund}
               onBacktest={(s) => { setSymbol(s); setView("backtest"); }}
               notify={notify}
             />

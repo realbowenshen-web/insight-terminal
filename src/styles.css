@@ -45,6 +45,7 @@ body {
 .flat { color: var(--flat); }
 .null { color: var(--muted); }
 .mt8 { margin-top: 8px; }
+.mb8 { margin-bottom: 8px; }
 .mt12 { margin-top: 12px; }
 .row { display: flex; align-items: center; }
 .between { justify-content: space-between; }
@@ -383,6 +384,18 @@ body {
 
 /* ---------------- 图表 ---------------- */
 .chart-wrap { position: relative; width: 100%; }
+.chart-legend {
+  display: flex; gap: 14px; padding: 2px 4px 0; font-size: 11px; color: var(--muted);
+}
+.chart-legend .lg-item { display: inline-flex; align-items: center; gap: 5px; }
+.chart-legend .lg-item i {
+  width: 14px; height: 2px; border-radius: 1px; display: inline-block;
+}
+/* 虚线用 repeating-linear-gradient 画，不能靠 border-style —— 2px 高的空盒
+   画虚线边框会缩成实心条，看起来和图里的虚线不是一回事。 */
+.chart-legend .lg-item i.dash {
+  background: repeating-linear-gradient(90deg, var(--muted) 0 4px, transparent 4px 7px);
+}
 .chart { display: block; overflow: visible; }
 .chart-empty {
   display: grid; place-items: center; color: var(--muted);
@@ -534,3 +547,121 @@ body {
   .nav-item { justify-content: center; }
   .signal-grid, .breadth-grid { grid-template-columns: repeat(2, 1fr); }
 }
+
+/* 加入组合的内联小表单 */
+.add-pos { display: inline-flex; align-items: center; gap: 6px; }
+.minput {
+  width: 78px; height: 27px; background: #0d141c; color: var(--text);
+  border: 1px solid var(--border-2); border-radius: 6px; padding: 0 8px;
+  font-size: 12px; outline: none; font-variant-numeric: tabular-nums;
+}
+.minput:focus { border-color: var(--accent); }
+
+/* 通用小卡片网格（估值/资金/组合都用） */
+.mini-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px 14px; }
+.mini { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+.mini-label { font-size: 10.5px; color: var(--muted); }
+.mini-value { font-size: 16px; font-weight: 600; letter-spacing: -.2px; }
+
+/* 分位条：0~100% 的水平刻度，指针标出当前位置 */
+.pct-track { position: relative; height: 6px; border-radius: 4px; margin: 6px 0 2px;
+  background: linear-gradient(90deg, #22b57f55 0%, #22b57f33 20%, #4a5a6d55 45%,
+    #9c5f4a55 70%, #f2555a55 100%); }
+.pct-pin { position: absolute; top: -3px; width: 2px; height: 12px; background: #fff;
+  border-radius: 2px; box-shadow: 0 0 5px #fff; transform: translateX(-1px); }
+.pct-scale { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); }
+
+/* 相关性矩阵 */
+.corr-tbl td, .corr-tbl th { text-align: center; padding: 5px 8px; font-size: 11.5px; }
+.corr-hot { background: #f2555a22; color: #ff9b9b; }
+.corr-cold { background: #22b57f14; color: #7fe0ad; }
+
+/* 基金标题区 */
+.fund-head { display: flex; align-items: flex-end; gap: 20px; flex-wrap: wrap; padding: 2px 2px 4px; }
+.fund-head h1 { margin: 0; font-size: 21px; font-weight: 650; }
+.fund-nav { margin-left: auto; display: flex; align-items: baseline; gap: 12px; }
+.fund-nav .v { font-size: 30px; font-weight: 650; line-height: 1; letter-spacing: -.4px; }
+
+/* 能力评分条 */
+.score-row { display: flex; flex-direction: column; gap: 3px; margin-bottom: 7px; }
+.score-top { display: flex; justify-content: space-between; font-size: 11.5px; }
+.score-bar { height: 5px; border-radius: 3px; background: #ffffff0c; overflow: hidden; }
+.score-fill { height: 100%; background: var(--accent); opacity: .8; border-radius: 3px; }
+
+/* 生息说明块 */
+.honest {
+  background: #e0a33a10; border: 1px solid #e0a33a33; color: #d9b473;
+  border-radius: 8px; padding: 8px 11px; font-size: 11.5px; line-height: 1.75;
+}
+
+/* 导航分组标题 */
+.nav-group {
+  font-size: 10px; color: var(--muted); letter-spacing: 1px;
+  padding: 12px 10px 4px; text-transform: uppercase;
+}
+.hit-kind {
+  margin-left: 6px; font-size: 10px; color: var(--muted);
+  background: #ffffff10; border-radius: 4px; padding: 0 4px;
+}
+
+/* 组合/估值里的表格在窄列下不换行 */
+.tbl td.nowrap { white-space: nowrap; }
+
+/* ---------------- 首页动线入口 ---------------- */
+.quick-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.quick-chip {
+  display: flex; flex-direction: column; gap: 3px; align-items: flex-start;
+  text-align: left; cursor: pointer; font: inherit;
+  background: var(--panel-2); border: 1px solid var(--border);
+  border-radius: 8px; padding: 9px 11px; color: var(--text);
+  transition: border-color .15s, background .15s;
+}
+.quick-chip:hover { border-color: var(--accent); background: #ffffff08; }
+.quick-chip b { font-size: 12.5px; font-weight: 600; }
+.quick-chip span { font-size: 10.5px; color: var(--muted); line-height: 1.5; }
+
+/* 指数卡上的估值分位 */
+.index-val {
+  margin-top: 5px; padding-top: 5px; border-top: 1px dashed var(--border);
+  display: flex; align-items: baseline; gap: 5px; font-size: 11px;
+}
+.index-val b { font-size: 12.5px; }
+.index-val.ok b, .index-val.ok .tiny { color: #22b57f; }
+.index-val.warn b, .index-val.warn .tiny { color: #e0a33a; }
+
+/* ---------------- 全市场估值温度 ---------------- */
+.val-glance { display: grid; grid-template-columns: 1.05fr 1fr; gap: 20px; }
+.val-left { display: flex; flex-direction: column; gap: 9px; }
+.val-dist-bar {
+  display: flex; height: 10px; border-radius: 6px; overflow: hidden;
+  background: #ffffff08;
+}
+.vd-seg.ok { background: #22b57f; }
+.vd-seg.warn { background: #e0a33a; }
+.vd-seg.flat { background: #5b6a86; }
+.val-dist-legend { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; font-size: 11.5px; }
+.vd-item { display: flex; align-items: center; gap: 4px; color: var(--muted); }
+.vd-dot { width: 7px; height: 7px; border-radius: 2px; display: inline-block; }
+.vd-dot.ok, .mini-title.ok { color: #22b57f; }
+.vd-dot.ok { background: #22b57f; }
+.vd-dot.warn { background: #e0a33a; }
+.vd-dot.flat { background: #5b6a86; }
+.mini-title { font-size: 11px; margin-bottom: 4px; }
+.mini-title.warn { color: #e0a33a; }
+.val-mini-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 2px; }
+.val-mini-row {
+  display: grid; grid-template-columns: 1fr auto auto; gap: 8px;
+  align-items: baseline; font-size: 11.5px; padding: 2.5px 0;
+  border-bottom: 1px dashed var(--border);
+}
+.val-mini-row .vn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.val-right { display: flex; flex-direction: column; gap: 8px; }
+.val-note { line-height: 1.7; }
+.linkbtn {
+  background: none; border: none; color: var(--accent); cursor: pointer;
+  font: inherit; font-size: 11px; padding: 0 0 0 4px;
+}
+.linkbtn:hover { text-decoration: underline; }
+.ok { color: var(--ok, #22b57f); }
+.warn { color: var(--warn, #e0a33a); }
+.tbl.compact td, .tbl.compact th { padding: 5px 8px; font-size: 11.5px; }
