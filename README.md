@@ -53,7 +53,7 @@ python3 scripts/bump_version.py 0.2.1            # 四处同步（不一致会�
 git tag v0.2.1 && git push origin v0.2.1        # CI 自动构建三平台并发 Release
 ```
 
-## 功能（v0.2.0）
+## 功能（v0.2.1）
 
 七个视图，后端 20 个接口，全部打进同一个本机 sidecar：
 
