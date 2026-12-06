@@ -1413,19 +1413,29 @@ def fee_ladder(code: str) -> dict:
 
     purchase = sections["purchase"]
     redeem = sections["redeem"]
-    notes = [
-        "申购费按「金额 − 金额/(1+费率)」计，不是「金额 × 费率」",
-        "赎回费按持有份额先进先出计算持有天数",
-        "优惠费率为天天基金渠道口径，其他渠道以该渠道公告为准",
-    ]
+    subscribe = sections["subscribe"]
+    # 注脚按「这段到底有没有」逐条给：给一个没有申购阶梯的场内 ETF 讲
+    # 「申购费 = 金额 − 金额/(1+费率)」只会让人以为是自己没找到那张表。
+    notes: list[str] = []
+    if purchase:
+        notes.append("申购费按「金额 − 金额/(1+费率)」计，不是「金额 × 费率」")
+        notes.append("优惠费率为天天基金渠道口径，其他渠道以该渠道公告为准")
+    if redeem:
+        notes.append("赎回费按持有份额先进先出计算持有天数")
     if any(r.get("flat") for r in purchase):
         notes.append("该基金申购费不分档，按单一费率计（源方未给金额区间）")
+    # 场内 ETF 只有募集期的认购阶梯，没有申购/赎回阶梯（买卖按券商佣金计）。
+    # 早先 `applicable` 只认 purchase/redeem，于是 510300 明明取到 3 档认购费率，
+    # 却被判成「未披露」整块丢掉 —— 取到了说没有，比取不到更糟。
+    if subscribe and not purchase and not redeem:
+        notes.append("该基金只在募集期披露认购费率；场内买卖按券商佣金计，"
+                     "没有申购/赎回阶梯")
     return {
         "code": code,
-        "applicable": bool(purchase or redeem),
-        "reason": None if (purchase or redeem) else "该基金费率页未披露申购/赎回阶梯",
+        "applicable": bool(purchase or subscribe or redeem),
+        "reason": None if (purchase or subscribe or redeem) else "该基金费率页未披露费率",
         "purchase": purchase,
-        "subscribe": sections["subscribe"],
+        "subscribe": subscribe,
         "redeem": redeem,
         "examples": _fee_examples(purchase, redeem),
         "source": "eastmoney_f10",

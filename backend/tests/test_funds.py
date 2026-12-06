@@ -530,6 +530,28 @@ def test_flat_fee_row_is_not_a_placeholder(monkeypatch):
     assert any("不分档" in n for n in out["notes"])
 
 
+def test_subscribe_only_fund_is_applicable(monkeypatch):
+    """场内 ETF 只有募集期的认购阶梯（510300 实测 3 档 1.0%）。
+
+    `applicable` 只认 purchase/redeem 时，这三档会被判成「未披露」整块丢掉 ——
+    取到了说没有，比取不到更糟。同时注脚要说明「没有申购/赎回阶梯」，
+    而不是给一张不存在的表讲申购费公式。
+    """
+    html = (
+        '<label class="left">认购费率</label><table>'
+        "<tr><td>小于50万元</td><td>1.00%</td></tr>"
+        "<tr><td>大于等于50万元</td><td>每笔1000元</td></tr></table>"
+    )
+    monkeypatch.setattr(funds, "_fee_page", lambda code: html)
+    out = funds.fee_ladder("510300")
+    assert out["applicable"] is True
+    assert len(out["subscribe"]) == 2
+    assert out["purchase"] == [] and out["redeem"] == []
+    assert any("场内买卖" in n for n in out["notes"])
+    # 没有申购阶梯时不能讲申购费公式
+    assert not any("申购费按" in n for n in out["notes"])
+
+
 # ------------------------------------------------------------ 盘中测算
 
 def _hd(stocks):

@@ -1186,10 +1186,9 @@ export function FundView({
                       </tbody>
                     </table>
                   ) : null}
-                  <div className="tiny muted mt8">
-                    申购费按「金额 − 金额/(1+费率)」计，不是「金额 × 费率」；
-                    赎回按先进先出算持有天数。
-                  </div>
+                  {fees.notes?.length ? (
+                    <div className="tiny muted mt8">{fees.notes.join("；")}。</div>
+                  ) : null}
                 </>
               ) : fees ? (
                 <div className="tiny muted mt8">{fees.reason ?? "该基金未披露逐档费率"}</div>

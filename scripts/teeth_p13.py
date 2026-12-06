@@ -168,6 +168,13 @@ TEETH = [
         "    if False:",
         [MT + "test_source_rejection_is_not_an_empty_set"],
     ),
+    (
+        "K19", "只有认购阶梯的场内 ETF 被判成「未披露」（3 档费率整块丢掉）",
+        F,
+        '        "applicable": bool(purchase or subscribe or redeem),',
+        '        "applicable": bool(purchase or redeem),',
+        [FT + "test_subscribe_only_fund_is_applicable"],
+    ),
 ]
 
 
