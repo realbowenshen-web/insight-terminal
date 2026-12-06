@@ -51,10 +51,10 @@ def main() -> None:
             "url": f"{base}/{artifact}",
         }
     if not platforms:
-        raise SystemExit(f"一个平台的签名都没有，sigs 目录内容: {list(sigs_dir.glob('*'))}")
+        raise SystemExit(f"no signature for any platform; sigs dir has: {[p.name for p in sigs_dir.glob('*')]}")
     data = {"version": version, "notes": f"洞见终端 {tag}", "platforms": platforms}
     out.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"latest.json 写好: {sorted(platforms)}；缺平台: {missing or '无'}")
+    print(f"latest.json written: platforms={sorted(platforms)} missing={missing or 'none'}")
 
 
 if __name__ == "__main__":
