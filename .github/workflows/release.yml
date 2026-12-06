@@ -65,7 +65,7 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "洞见终端 ${{ github.ref_name }}"
-          releaseBody: "自动构建：Mac(Apple Silicon/Intel) + Windows x64。更新通道已签名。"
+          releaseBody: "自动构建：macOS Apple Silicon + Windows x64；更新通道已签名（latest.json 由 tauri-action 生成）。"
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
@@ -76,18 +76,3 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/upload_sigs.py "${{ github.ref_name }}"
         shell: bash
-
-  updater-json:
-    needs: build
-    if: always() && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Download signatures & build latest.json
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release download "${{ github.ref_name }}" -p "*.sig" -D sigs
-          python3 scripts/make_latest_json.py "${{ github.ref_name }}" sigs latest.json
-          cat latest.json
-          gh release upload "${{ github.ref_name }}" latest.json --clobber

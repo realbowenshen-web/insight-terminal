@@ -22,7 +22,8 @@
 
 ## 更新机制（远程用户零维护）
 
-- 打 tag `v*` → GitHub Actions 自动出 Windows x64 + Mac 双架构包 → 签名上传 Releases（含 latest.json）
+- 打 tag `v*` → GitHub Actions 自动出 **Windows x64 + macOS Apple Silicon** 包 → 签名上传 Releases（含 latest.json）
+- Intel Mac 不在矩阵内（`macos-13` runner 无限期排队，实测把整轮拖成永久 queued）；需要时在本机 Intel Mac 直接 `npm run tauri build`
 - 用户端启动/收盘后各查一次更新，静默下载、一键重启完成升级
 - 程序目录与数据目录分离：升级不碰用户数据
 - 版本签名密钥在仓库 Secrets（TAURI_SIGNING_PRIVATE_KEY / _PASSWORD）
@@ -48,5 +49,6 @@ git tag v0.1.1 && git push origin v0.1.1        # CI 自动构建三平台并发
 
 - DuckDB 迁移框架（版本化、失败即停、幂等）
 - 日K取数（东财→腾讯回退链）+ 本地落库 + 截断可见
-- 桌面壳 + 更新通道 + 三平台 CI
+- 桌面壳 + Rust 侧真正启动 sidecar（退出 kill）+ 前端健康轮询
+- 更新通道闭环：createUpdaterArtifacts 产 `.sig` → latest.json（tauri-action）→ 前端检查/下载/重启
 - 后端冒烟测试 7 条（含拦截页、补0、幂等牙齿）
