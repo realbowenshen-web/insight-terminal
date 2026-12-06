@@ -1103,11 +1103,15 @@ export function FundView({
 
             <Panel title="费率与交易" className="span-6"
               extra={fees?.applicable ? <span className="muted tiny">逐档费率</span> : null}>
-              <div className="mini-grid" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
-                <Stat label="原申购费" value={feeSummary.source === null ? "—" : pctPlain(feeSummary.source)} />
-                <Stat label="当前申购费" value={feeSummary.current === null ? "—" : pctPlain(feeSummary.current)} />
-                <Stat label="起购金额" value={feeSummary.min === null ? "—" : `¥${fmt(feeSummary.min, 0)}`} />
-              </div>
+              {/* 场内 ETF 没有场外申购费率，三个数字会全是「—」；这种情况下
+                  不摆三个空槽，信息由下面的认购阶梯与注脚承担。 */}
+              {feeSummary.source !== null || feeSummary.current !== null || feeSummary.min !== null ? (
+                <div className="mini-grid" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
+                  <Stat label="原申购费" value={feeSummary.source === null ? "—" : pctPlain(feeSummary.source)} />
+                  <Stat label="当前申购费" value={feeSummary.current === null ? "—" : pctPlain(feeSummary.current)} />
+                  <Stat label="起购金额" value={feeSummary.min === null ? "—" : `¥${fmt(feeSummary.min, 0)}`} />
+                </div>
+              ) : null}
               {detail.quote ? (
                 <div className="muted tiny mt8">
                   场内行情：{fmt(detail.quote.price, 3)}（{pct(detail.quote.change_pct)}）·

@@ -48,7 +48,7 @@ def _type_label(kind: str | None) -> str:
     return _TYPE_LABEL.get(kind or "", kind or "未知")
 
 
-VERSION = "0.9.2"
+VERSION = "0.9.3"
 BJ = timezone(timedelta(hours=8))
 
 app = FastAPI(title="InsightTerminal", version=VERSION)
@@ -198,6 +198,30 @@ def diagnostics():
                 "ROE%": p.get("roe_pct"), "源": fin["source"],
                 "降级": fin["degraded"]}
 
+    def _margin_check() -> dict:
+        """两融自检报「标的类型」与「取到几天」—— 非标的返回空集是正常的，
+        自检不能把正常当失败，也不能把失败当正常。"""
+        m = margin.stock_margin("600519", "sh", 20)
+        return {"适用": m["applicable"], "天数": m["returned"],
+                "最新": (m["latest"] or {}).get("date"),
+                "占比%": (m["latest"] or {}).get("fin_balance_pct_cap")}
+
+    def _forecast_check() -> dict:
+        f = fundamentals.performance_forecast("600519", "sh", 4)
+        return {"预告": len(f["forecasts"]), "快报": len(f["expresses"]),
+                "单边失败": f["errors"] or None}
+
+    def _fund_industry_check() -> dict:
+        ind = funds.industry_allocation("110022", 1)
+        latest = ind.get("latest") or {}
+        return {"适用": ind["applicable"], "期": latest.get("period"),
+                "行业数": len(latest.get("items") or [])}
+
+    def _fund_fee_check() -> dict:
+        fee = funds.fee_ladder("110022")
+        return {"适用": fee["applicable"], "申购档": len(fee["purchase"]),
+                "赎回档": len(fee["redeem"])}
+
     checks: list[tuple[str, Any]] = [
         ("日K · 600519", _kline_check),
         ("全市场快照", _snapshot_check),
@@ -208,6 +232,10 @@ def diagnostics():
         ("分时 · 600519", _minute_check),
         ("财报 · 600519", _finance_check),
         ("实时报价 · 600519", lambda: {"价": sources.fetch_quote("600519", "sh")["price"]}),
+        ("两融 · 600519", _margin_check),
+        ("业绩预告 · 600519", _forecast_check),
+        ("行业配置 · 110022", _fund_industry_check),
+        ("费率阶梯 · 110022", _fund_fee_check),
     ]
     out = []
     for name, fn in checks:
