@@ -18,10 +18,6 @@ jobs:
             args: --target aarch64-apple-darwin
             triple: aarch64-apple-darwin
             binext: ""
-          - platform: macos-13            # Intel Mac
-            args: --target x86_64-apple-darwin
-            triple: x86_64-apple-darwin
-            binext: ""
           - platform: windows-latest      # 客户端 Windows x64
             args: --target x86_64-pc-windows-msvc
             triple: x86_64-pc-windows-msvc
