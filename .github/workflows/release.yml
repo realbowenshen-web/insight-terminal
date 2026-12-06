@@ -38,6 +38,12 @@ jobs:
           chmod +x src-tauri/binaries/insight-server-${{ matrix.triple }}${{ matrix.binext }}
         shell: bash
 
+      - name: Version consistency gate
+        run: python3 scripts/bump_version.py --check
+
+      - name: Run backend tests
+        run: python -m pytest -q
+
       - name: Setup Node 20
         uses: actions/setup-node@v4
         with:

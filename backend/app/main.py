@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .db import connect, db_path, migrate
 from .sources import SourceError, fetch_kline_daily, parse_symbol
 
-VERSION = "0.1.0"
+VERSION = "0.1.3"
 BJ = timezone(timedelta(hours=8))
 
 app = FastAPI(title="InsightTerminal", version=VERSION)
