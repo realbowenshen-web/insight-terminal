@@ -1,64 +1,66 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { api, type SnapshotRow } from "./api";
+import { OverviewView } from "./views/Overview";
+import { WatchlistView } from "./views/Watchlist";
+import { StockView } from "./views/StockView";
+import { ScannerView } from "./views/Scanner";
+import { BacktestView } from "./views/Backtest";
+import { TimingView } from "./views/Timing";
+import { DiagnosticsView } from "./views/Diagnostics";
 
-const SERVER = "http://127.0.0.1:17877";
+type ViewKey = "overview" | "watchlist" | "stock" | "scanner" | "backtest" | "timing" | "diag";
 
-type KlineResp = {
-  symbol: string;
-  total: number;
-  returned: number;
-  truncated: boolean;
-  source: string | null;
-  fetched: number | null;
-  rows: {
-    date: string;
-    open: number | null;
-    close: number | null;
-    high: number | null;
-    low: number | null;
-    volume: number | null;
-    amount: number | null;
-  }[];
-};
+const NAV: { key: ViewKey; label: string; hint: string; icon: string }[] = [
+  { key: "overview", label: "市场总览", hint: "指数 / 情绪 / 板块 / 榜单", icon: "M3 3h7v7H3zM14 3h7v4h-7zM14 10h7v11h-7zM3 13h7v8H3z" },
+  { key: "watchlist", label: "自选池", hint: "盯自己的票", icon: "M12 3l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L12 17l-5.6 3.2 1.3-6.3L3 9.6l6.3-.7z" },
+  { key: "stock", label: "个股详情", hint: "K线 / 指标 / 信号", icon: "M4 19V9m4 10V5m4 14v-7m4 7V8m4 11v-4" },
+  { key: "scanner", label: "选股器", hint: "条件筛选 + 形态确认", icon: "M3 5h18l-7 8v6l-4 2v-8z" },
+  { key: "backtest", label: "策略回测", hint: "A股约束 + 样本外", icon: "M3 12a9 9 0 1 1 3 6.7M3 12l4 3M12 7v5l3 2" },
+  { key: "timing", label: "择时", hint: "情绪温度 / 多策略", icon: "M12 21a9 9 0 1 1 9-9M12 12l5-5" },
+  { key: "diag", label: "诊断", hint: "数据源 / 版本 / 边界", icon: "M12 8v5m0 3.5v.5M10.3 3.9L2.6 17a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" },
+];
 
-function Cell({ v }: { v: number | null }) {
-  // 缺失如实显示 —，绝不补 0
-  if (v === null || v === undefined) return <td className="null">—</td>;
-  return <td>{v.toLocaleString("zh-CN", { maximumFractionDigits: 2 })}</td>;
+function Icon({ d }: { d: string }) {
+  return (
+    <svg viewBox="0 0 24 24" width="17" height="17" fill="none"
+      stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+      <path d={d} />
+    </svg>
+  );
 }
 
 /** sidecar 启动需要 1~2 秒：轮询直到就绪，超时如实报未就绪，不假装正常。 */
 function useServerHealth() {
-  const [health, setHealth] = useState<string>("连接本机服务…");
+  const [health, setHealth] = useState("连接本机服务…");
   const [ready, setReady] = useState(false);
+  const [version, setVersion] = useState<string | null>(null);
   const tries = useRef(0);
 
   useEffect(() => {
     let alive = true;
     const tick = async () => {
       try {
-        const r = await fetch(`${SERVER}/health`, { cache: "no-store" });
-        const h = await r.json();
+        const h = await api.health();
         if (!alive) return;
-        setHealth(`服务正常 · v${h.version}`);
+        setHealth("服务正常");
+        setVersion(h.version);
         setReady(true);
         return;
       } catch {
         if (!alive) return;
         tries.current += 1;
         if (tries.current >= 20) {
-          setHealth("本机服务未启动（sidecar 未就绪，请查日志）");
+          setHealth("本机服务未启动（sidecar 未就绪，请到诊断页查看）");
           return;
         }
         setTimeout(tick, 500);
       }
     };
     void tick();
-    return () => {
-      alive = false;
-    };
+    return () => { alive = false; };
   }, []);
 
-  return { health, ready };
+  return { health, ready, version };
 }
 
 /** 更新检查：启动后查一次，有新版给出明确按钮，不静默改用户机器。 */
@@ -68,7 +70,6 @@ function useUpdater() {
   const [msg, setMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    // 浏览器里跑（npm run dev 无 Tauri 环境）直接跳过
     if (!("__TAURI_INTERNALS__" in window)) return;
     (async () => {
       try {
@@ -76,7 +77,6 @@ function useUpdater() {
         const upd = await check();
         if (upd?.available) setInfo({ version: upd.version });
       } catch (e) {
-        // 更新检查失败不该阻断主流程，但要让用户看得见
         setMsg(`更新检查失败：${String(e)}`);
       }
     })();
@@ -109,90 +109,176 @@ function useUpdater() {
 }
 
 export default function App() {
-  const { health, ready } = useServerHealth();
+  const { health, ready, version } = useServerHealth();
   const { info, busy, msg, install } = useUpdater();
-  const [symbol, setSymbol] = useState("600519");
-  const [data, setData] = useState<KlineResp | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  // 支持 ?view=stock&symbol=600519 直达（截图验收 / 排障用）
+  const boot = (() => {
+    const p = new URLSearchParams(window.location.search);
+    const v = p.get("view") as ViewKey | null;
+    return {
+      view: (v && NAV.some((n) => n.key === v) ? v : "overview") as ViewKey,
+      symbol: p.get("symbol") || "600519",
+    };
+  })();
+  const [view, setView] = useState<ViewKey>(boot.view);
+  const [symbol, setSymbol] = useState(boot.symbol);
+  const [toast, setToast] = useState<{ text: string; tone: "ok" | "warn" } | null>(null);
 
-  const load = useCallback(async (sym: string) => {
-    setLoading(true);
-    setErr(null);
-    try {
-      const r = await fetch(
-        `${SERVER}/api/kline/daily?symbol=${encodeURIComponent(sym)}&limit=250`,
-      );
-      if (!r.ok) {
-        const body = await r.json().catch(() => ({}));
-        throw new Error(body.detail || `HTTP ${r.status}`);
-      }
-      setData(await r.json());
-    } catch (e) {
-      setErr(String(e));
-      setData(null);
-    } finally {
-      setLoading(false);
-    }
+  const [q, setQ] = useState("");
+  const [hits, setHits] = useState<SnapshotRow[]>([]);
+  const [openSearch, setOpenSearch] = useState(false);
+  const [appVersion, setAppVersion] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) { setAppVersion("dev"); return; }
+    void import("@tauri-apps/api/app")
+      .then((m) => m.getVersion())
+      .then(setAppVersion)
+      .catch(() => setAppVersion(null));
   }, []);
 
+  const notify = (text: string, tone: "ok" | "warn" = "ok") => {
+    setToast({ text, tone });
+    window.setTimeout(() => setToast(null), 3200);
+  };
+
+  const goStock = (code: string) => {
+    setSymbol(code);
+    setView("stock");
+    setQ("");
+    setHits([]);
+    setOpenSearch(false);
+  };
+
+  // 搜索防抖：1 个字符起搜，避免每敲一下就拉全市场
+  useEffect(() => {
+    const t = q.trim();
+    if (!t) { setHits([]); return; }
+    const id = window.setTimeout(async () => {
+      try {
+        const r = await api.search(t, 12);
+        setHits(r.rows);
+        setOpenSearch(true);
+      } catch {
+        setHits([]);
+      }
+    }, 260);
+    return () => window.clearTimeout(id);
+  }, [q]);
+
   return (
-    <main className="wrap">
-      <header>
-        <h1>洞见终端</h1>
-        <span className={ready ? "ok" : "bad"}>{health}</span>
-      </header>
-
-      {info && (
-        <div className="update">
-          发现新版本 v{info.version}
-          <button disabled={busy} onClick={install}>
-            {busy ? "处理中…" : "下载并重启更新"}
-          </button>
+    <div className="app">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-mark">洞</div>
+          <div>
+            <div className="brand-name">洞见终端</div>
+            <div className="brand-sub">Insight Terminal</div>
+          </div>
         </div>
-      )}
-      {msg && <p className="meta">{msg}</p>}
 
-      <section className="bar">
-        <input
-          value={symbol}
-          onChange={(e) => setSymbol(e.target.value)}
-          placeholder="代码，如 600519 / sh600519"
-          onKeyDown={(e) => e.key === "Enter" && load(symbol)}
-        />
-        <button disabled={loading || !ready} onClick={() => load(symbol)}>
-          {loading ? "取数中…" : "查日K"}
-        </button>
-      </section>
+        <nav className="nav">
+          {NAV.map((n) => (
+            <button
+              key={n.key}
+              className={view === n.key ? "nav-item active" : "nav-item"}
+              onClick={() => setView(n.key)}
+              title={n.hint}
+            >
+              <Icon d={n.icon} />
+              <span>{n.label}</span>
+            </button>
+          ))}
+        </nav>
 
-      {err && <p className="err">{err}</p>}
+        <div className="sidebar-foot">
+          <div className="row between">
+            <span className={`dot ${ready ? "ok" : "warn"}`} />
+            <span className="tiny muted">{health}</span>
+          </div>
+          <div className="tiny muted">服务 v{version ?? "—"}</div>
+        </div>
+      </aside>
 
-      {data && (
-        <section>
-          <p className="meta">
-            {data.symbol} · 来源 {data.source ?? "—"} · 共 {data.total} 根，
-            本页显示最近 {data.returned} 根
-            {data.truncated && <b>（已截断）</b>}
-          </p>
-          <table>
-            <thead>
-              <tr>
-                <th>日期</th><th>开</th><th>收</th><th>高</th><th>低</th>
-                <th>量</th><th>额</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.rows.map((r) => (
-                <tr key={r.date}>
-                  <td>{r.date}</td>
-                  <Cell v={r.open} /><Cell v={r.close} /><Cell v={r.high} />
-                  <Cell v={r.low} /><Cell v={r.volume} /><Cell v={r.amount} />
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </section>
-      )}
-    </main>
+      <div className="main">
+        <header className="topbar">
+          <div className="search-wrap">
+            <input
+              className="search"
+              value={q}
+              placeholder="搜索代码或名称，回车直达（如 600519 / 茅台 / 510300）"
+              onChange={(e) => setQ(e.target.value)}
+              onFocus={() => hits.length && setOpenSearch(true)}
+              onBlur={() => window.setTimeout(() => setOpenSearch(false), 150)}
+              onKeyDown={(e) => {
+                if (e.key !== "Enter") return;
+                const t = q.trim();
+                if (/^(\d{6}|(sh|sz|bj)\d{6})$/i.test(t)) goStock(t);
+                else if (hits[0]) goStock(hits[0].code);
+              }}
+            />
+            {openSearch && hits.length ? (
+              <div className="search-drop">
+                {hits.map((h) => (
+                  <button key={h.code} className="search-hit" onMouseDown={() => goStock(h.code)}>
+                    <span className="hit-name">{h.name}</span>
+                    <span className="hit-code">{h.code}</span>
+                    <span className={`hit-pct ${(h.change_pct ?? 0) >= 0 ? "up" : "down"}`}>
+                      {h.change_pct === null ? "—"
+                        : `${h.change_pct > 0 ? "+" : ""}${h.change_pct.toFixed(2)}%`}
+                    </span>
+                    <span className="hit-price">{h.price === null ? "—" : h.price.toFixed(2)}</span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            {openSearch && !hits.length && q.trim() ? (
+              <div className="search-drop">
+                <div className="search-empty">没有匹配" {q} "的股票</div>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="topbar-right">
+            {info ? (
+              <button className="btn sm" onClick={install} disabled={busy}>
+                {busy ? "更新中…" : `更新到 v${info.version}`}
+              </button>
+            ) : null}
+            {msg ? <span className="tiny muted">{msg}</span> : null}
+          </div>
+        </header>
+
+        <main className="content">
+          {view === "overview" ? <OverviewView onPick={goStock} /> : null}
+          {view === "watchlist" ? <WatchlistView onPick={goStock} notify={notify} /> : null}
+          {view === "stock" ? (
+            <StockView
+              symbol={symbol}
+              onPick={goStock}
+              onBacktest={(s) => { setSymbol(s); setView("backtest"); }}
+              notify={notify}
+            />
+          ) : null}
+          {view === "scanner" ? <ScannerView onPick={goStock} /> : null}
+          {view === "backtest" ? <BacktestView symbol={symbol} onPick={goStock} /> : null}
+          {view === "timing" ? <TimingView /> : null}
+          {view === "diag" ? (
+            <DiagnosticsView appVersion={appVersion} updateSlot={
+              info ? (
+                <div className="note-bar">
+                  发现新版本 v{info.version}
+                  <button className="btn sm" onClick={install} disabled={busy}>
+                    {busy ? "处理中…" : "下载并重启更新"}
+                  </button>
+                </div>
+              ) : null
+            } />
+          ) : null}
+        </main>
+      </div>
+
+      {toast ? <div className={`toast ${toast.tone}`}>{toast.text}</div> : null}
+    </div>
   );
 }

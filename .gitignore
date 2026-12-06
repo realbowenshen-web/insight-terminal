@@ -14,3 +14,7 @@ data/
 *.duckdb
 *.duckdb.wal
 app-icon.png
+
+# 验收截图/中间产物
+.shots/
+*.teeth-bak

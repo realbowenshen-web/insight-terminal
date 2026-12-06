@@ -22,11 +22,16 @@ from app.main import app  # noqa: E402
 def test_migrate_creates_tables_and_is_idempotent():
     conn = connect()
     try:
-        assert migrate(conn) == [1]
+        # 0001 日K/元数据，0002 自选池/回测记录 —— 新增迁移必须同步这里
+        assert migrate(conn) == [1, 2]
         assert migrate(conn) == []  # 幂等
         cols = {r[1] for r in conn.execute(
             "PRAGMA table_info('kline_daily')").fetchall()}
         assert {"symbol", "date", "open", "close", "source", "fqt"} <= cols
+        t2 = {r[1] for r in conn.execute("PRAGMA table_info('watchlist')").fetchall()}
+        assert {"code", "name", "note", "added_at", "group_name"} <= t2
+        t3 = {r[1] for r in conn.execute("PRAGMA table_info('backtest_runs')").fetchall()}
+        assert {"code", "strategy", "stats_json", "oos_json"} <= t3
     finally:
         conn.close()
     assert db_path().exists()
@@ -71,19 +76,27 @@ def test_parse_tencent_canned():
 
 
 def _parse_tx(data, code, market):
-    """绕过网络：直接复用 fetch_tencent 的解析逻辑做单测的辅助（罐头注入）。"""
+    """绕过网络：直接把罐头报文喂给解析层。
+
+    必须 patch `sources._http_get`（唯一出网口）。历史血证：早先 patch 的是
+    `requests.get`，而实现走 `_session.get` ⇒ patch 打空、用例真打网络，
+    断言 2 根却拿回 500 根真数据，红在别的地方还以为是解析坏了。
+    """
     import app.sources as s
 
-    orig_get = s.requests.get
     class _FakeResp:
         status_code = 200
+        text = ""
+
         def json(self):
             return data
-    s.requests.get = lambda *a, **k: _FakeResp()
+
+    orig = s._http_get
+    s._http_get = lambda *a, **k: _FakeResp()
     try:
         return s.fetch_tencent(code, market)
     finally:
-        s.requests.get = orig_get
+        s._http_get = orig
 
 
 def test_source_error_on_waf_page():
@@ -92,16 +105,18 @@ def test_source_error_on_waf_page():
     class _FakeResp:
         status_code = 200
         text = "<html>请完成验证</html>"
+
         def json(self):
             raise ValueError("not json")
-    orig = s.requests.get
-    s.requests.get = lambda *a, **k: _FakeResp()
+
+    orig = s._http_get
+    s._http_get = lambda *a, **k: _FakeResp()
     try:
         with pytest.raises(SourceError) as ei:
             s.fetch_eastmoney("600519", "sh")
         assert "拦截页" in str(ei.value) or "非 JSON" in str(ei.value)
     finally:
-        s.requests.get = orig
+        s._http_get = orig
 
 
 def test_upsert_idempotent():
