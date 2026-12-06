@@ -135,7 +135,7 @@ function ValGlance({ items, spread, onGoto }: {
                 <span className="vn">{x.name ?? x.code}</span>
                 <span className="num muted">PE {fmt(x.pe, 1)}</span>
                 <b className="num ok">
-                  {((x.pe_percentile ?? 0) * 100).toFixed(0)}%
+                  {pctPlain(x.pe_percentile === null ? null : x.pe_percentile * 100, 0)}
                 </b>
               </div>
             ))}
@@ -148,7 +148,7 @@ function ValGlance({ items, spread, onGoto }: {
                 <span className="vn">{x.name ?? x.code}</span>
                 <span className="num muted">PE {fmt(x.pe, 1)}</span>
                 <b className="num warn">
-                  {((x.pe_percentile ?? 0) * 100).toFixed(0)}%
+                  {pctPlain(x.pe_percentile === null ? null : x.pe_percentile * 100, 0)}
                 </b>
               </div>
             ))}

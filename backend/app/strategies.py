@@ -186,6 +186,168 @@ def momentum(n: int = 20, threshold: float = 0.05):
     return fn
 
 
+# ---------------- 通达信口径工具 ----------------
+
+def _tqsma(values: Sequence[float | None], n: int, m: int = 1) -> list[float | None]:
+    """通达信 SMA(X,N,M)：`Y = (M*X + (N-M)*Y') / N`，**递归**加权。
+
+    不能用普通 `sma()` 顶替：普通均值是等权窗口，递归 SMA 带记忆，
+    两者算出来的动能值能差十几个点，穿越阈值的位置整段错位。
+    """
+    out: list[float | None] = []
+    prev: float | None = None
+    for v in values:
+        if v is None:
+            out.append(prev)
+            continue
+        prev = v if prev is None else (m * v + (n - m) * prev) / n
+        out.append(prev)
+    return out
+
+
+def _hhv(values: Sequence[float | None], n: int) -> list[float | None]:
+    out: list[float | None] = []
+    for i in range(len(values)):
+        if i + 1 < n:
+            out.append(None)
+            continue
+        win = values[i + 1 - n: i + 1]
+        out.append(None if any(v is None for v in win) else max(win))  # type: ignore[arg-type]
+    return out
+
+
+def _llv(values: Sequence[float | None], n: int) -> list[float | None]:
+    out: list[float | None] = []
+    for i in range(len(values)):
+        if i + 1 < n:
+            out.append(None)
+            continue
+        win = values[i + 1 - n: i + 1]
+        out.append(None if any(v is None for v in win) else min(win))  # type: ignore[arg-type]
+    return out
+
+
+def _rsv(high: Sequence[float | None], low: Sequence[float | None],
+         close: Sequence[float | None], n: int) -> list[float | None]:
+    """RSV = (C - LLV(L,N)) / (HHV(H,N) - LLV(L,N)) × 100。
+
+    分母为 0（恒价 / 全零成交）时取 50（中性），与 App 的除法保护一致：
+    否则 RSV 恒为 0，KD 跟着贴地，会连片误报"坑底"。
+    """
+    hi, lo = _hhv(high, n), _llv(low, n)
+    out: list[float | None] = []
+    for i in range(len(close)):
+        h, l, c = hi[i], lo[i], close[i]
+        if h is None or l is None or c is None:
+            out.append(None)
+            continue
+        rng = h - l
+        out.append(50.0 if rng == 0 else (c - l) / rng * 100)
+    return out
+
+
+def _ok_vol(vol: Sequence[float | None], i: int) -> bool:
+    """成交量为 0 的僵尸标的不出信号。
+
+    None 不等于 0：源没给量是"不知道"，不是"没成交"，不能当成过滤掉。
+    """
+    return vol[i] is None or vol[i] > 0
+
+
+# ---------------- 9. 趋势拐点（App 内置·力度指标） ----------------
+
+def trend_pivot(bottom: float = 10, top: float = 80):
+    """动能值穿越进入底部区（< bottom）买入，穿越进入顶部区（> top）卖出。
+
+    判据来自洞见财富 App 的「力度指标」原公式：EMA(C,11)/EMA(C,4) 定多空，
+    RSV(34)→SMA(RSV,5,1)→EMA(·,2) 得平滑动能。**穿越式**触发：
+    进入区间当天报一次，区间内不重复报，所以不会在底部磨一整个月天天喊买。
+    """
+    def fn(bars: Sequence[Bar], i: int, ctx: dict) -> float:
+        if i < 40:
+            return 0.0
+        close = [b.close for b in bars[: i + 1]]
+        high = [b.high for b in bars[: i + 1]]
+        low = [b.low for b in bars[: i + 1]]
+        vol = [getattr(b, "volume", None) for b in bars[: i + 1]]
+        smooth = ind.ema(_tqsma(_rsv(high, low, close, 34), 5, 1), 2)
+        cur, prev = smooth[i], smooth[i - 1]
+        if cur is None or prev is None:
+            return 0.0
+        if cur < bottom <= prev and _ok_vol(vol, i):
+            return 1.0
+        if cur > top >= prev:
+            return 0.0
+        return 1.0 if ctx.get("shares", 0) else 0.0
+    return fn
+
+
+# ---------------- 10. 情绪顶底（App 内置·情绪模块） ----------------
+
+def sentiment_turn(n: int = 60, smooth: int = 6, midline: float = 50):
+    """情绪值从底部拐头上行且仍在 50 下方买入；从顶部拐头下行且仍在 50 上方卖出。
+
+    情绪值 = MA((C-LLV(L,N))/(HHV(H,N)-LLV(L,N))×100, smooth)，衡量价格在
+    近 N 根区间里的相对位置。只在 **50 以下的拐头** 买 —— 那是"跌势里第一次转身"，
+    不是追高；50 以上的拐头则是顶部第一根松动的K线。
+    """
+    def fn(bars: Sequence[Bar], i: int, ctx: dict) -> float:
+        if i < n + 2:
+            return 0.0
+        close = [b.close for b in bars[: i + 1]]
+        high = [b.high for b in bars[: i + 1]]
+        low = [b.low for b in bars[: i + 1]]
+        vol = [getattr(b, "volume", None) for b in bars[: i + 1]]
+        emo = ind.sma(_rsv(high, low, close, n), smooth)
+        a, b = emo[i], emo[i - 1]
+        if a is None or b is None:
+            return 0.0
+        if a > b and a < midline and _ok_vol(vol, i):
+            return 1.0
+        if a < b and a > midline:
+            return 0.0
+        return 1.0 if ctx.get("shares", 0) else 0.0
+    return fn
+
+
+# ---------------- 11. KD 极值反弹（App 内置·坑底拐点） ----------------
+
+def kd_extreme(n: int = 98, m1: int = 3, m2: int = 3,
+               low: float = 5, high: float = 95):
+    """KD 在坑底首次抬头的那个点买入，在顶部首次回落时卖出。
+
+    App 里这条判据跑在分时序列上（一天 240 根）；桌面端把它跑在日线上，
+    N=98 就成了约五个月的慢速 KD —— 判据本身没改，押的仍是"探底后第一次
+    转身"，只是时间尺度是"天"而不是"分钟"。
+
+    只认**第一次**抬头：`REF(KD,1) <= REF(KD,2)` 要求前一根还在往下探，
+    所以同一个坑里只报一次，不会在底部横盘时反复触发。
+    """
+    def fn(bars: Sequence[Bar], i: int, ctx: dict) -> float:
+        if i < n + 5:
+            return 0.0
+        close = [b.close for b in bars[: i + 1]]
+        hi = [b.high for b in bars[: i + 1]]
+        lo = [b.low for b in bars[: i + 1]]
+        vol = [getattr(b, "volume", None) for b in bars[: i + 1]]
+        rsv = _rsv(hi, lo, close, n)
+        k = _tqsma(rsv, m1, 1)
+        d = _tqsma(k, m2, 1)
+        kd = _tqsma([None if (a is None or b is None) else (a + b) / 2
+                     for a, b in zip(k, d)], 5, 1)
+        v0, v1, v2 = kd[i], kd[i - 1], kd[i - 2]
+        if v0 is None or v1 is None or v2 is None:
+            return 0.0
+        up = v1 < low and v1 <= v2 and v0 > v1 and _ok_vol(vol, i)
+        down = v1 > high and v1 >= v2 and v0 < v1
+        if up:
+            return 1.0
+        if down:
+            return 0.0
+        return 1.0 if ctx.get("shares", 0) else 0.0
+    return fn
+
+
 # ---------------- 注册表 ----------------
 
 STRATEGIES: dict[str, dict] = {
@@ -228,6 +390,27 @@ STRATEGIES: dict[str, dict] = {
         "name": "动量持有", "fn": momentum,
         "desc": "近 20 日涨幅 >5% 且价在 MA20 上方持有，动量转负离场。",
         "params": {"n": 20, "threshold": 0.05},
+    },
+    "trend_pivot": {
+        "name": "趋势拐点", "fn": trend_pivot,
+        "desc": "动能值（RSV34→SMA5→EMA2）跌进底部区买入、冲进顶部区卖出。"
+                "只在穿越当天触发一次，适合抄底不追高。",
+        "params": {"bottom": 10, "top": 80},
+        "origin": "洞见财富 App · 力度指标",
+    },
+    "sentiment_turn": {
+        "name": "情绪顶底", "fn": sentiment_turn,
+        "desc": "情绪值（价格在 60 日区间中的位置，6 日均）在 50 下方拐头向上买入，"
+                "在 50 上方拐头向下卖出。抓的是转折的第一根，不是最低点。",
+        "params": {"n": 60, "smooth": 6, "midline": 50},
+        "origin": "洞见财富 App · 情绪模块",
+    },
+    "kd_extreme": {
+        "name": "KD 极值反弹", "fn": kd_extreme,
+        "desc": "慢速 KD 在坑底首次抬头买入、顶部首次回落卖出；同一个坑只报一次。"
+                "日线上 N=98 约等于五个月的窗口。",
+        "params": {"n": 98, "m1": 3, "m2": 3, "low": 5, "high": 95},
+        "origin": "洞见财富 App · 分时KD 极值拐点",
     },
 }
 
@@ -279,3 +462,58 @@ def last_signals(bars: Sequence[Bar], ctx: dict | None = None,
                     "params": s.get("params") or {},
                     "signal": signal, "error": err})
     return out
+
+
+def events(bars: Sequence[Bar], key: str, overrides: dict | None = None,
+           limit: int = 20, lookahead: int = 5) -> dict:
+    """逐根跑策略，把仓位 0→1 记为买点、1→0 记为卖点，给出最近的触发明细。
+
+    为什么不是只给"当前持有/空仓"：一个信号策略有没有用，用户要看的是
+    "上次触发在哪天、当时什么价、之后涨了没有"。只报当前状态等于让用户
+    自己每天来盯，那还不如不做。
+
+    触发后不足 `lookahead` 根的，`after` 为 None —— 不拿"至今涨幅"冒充
+    "5 日后涨幅"，两者是不同的问题。
+    """
+    fn = build(key, overrides)
+    ctx = {"shares": 0, "entry": 0.0}
+    rows: list[dict] = []
+    prev = 0.0
+    for i in range(len(bars)):
+        pos = fn(bars, i, ctx)
+        pos = 0.0 if pos is None else float(pos)
+        if pos > 0 and prev <= 0:
+            side = "buy"
+        elif pos <= 0 and prev > 0:
+            side = "sell"
+        else:
+            prev = pos
+            continue
+        b = bars[i]
+        after = None
+        j = i + lookahead
+        if j < len(bars) and b.close:
+            after = bars[j].close / b.close - 1
+        rows.append({
+            "date": b.date, "side": side, "price": b.close,
+            "after": after, "lookahead": lookahead,
+        })
+        prev = pos
+    return {
+        "strategy": key, "name": STRATEGIES[key]["name"],
+        "params": {**(STRATEGIES[key].get("params") or {}), **(overrides or {})},
+        "total": len(rows),
+        "events": rows[-limit:][::-1],   # 最近的在前
+        # 只看已满 lookahead 的那些，未到期的不能算进胜率
+        "hit_rate": _hit_rate(rows),
+        "lookahead": lookahead,
+    }
+
+
+def _hit_rate(rows: list[dict]) -> float | None:
+    """买点后 N 根上涨的占比。卖出不算在里面：它衡量的是"跑对了没有"，
+    与"买点准不准"是两件事，混在一起算会得出没有意义的数。"""
+    done = [r["after"] for r in rows if r["side"] == "buy" and r["after"] is not None]
+    if not done:
+        return None
+    return sum(1 for x in done if x > 0) / len(done)

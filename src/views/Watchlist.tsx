@@ -17,6 +17,7 @@ export function WatchlistView({
   const [rows, setRows] = useState<WatchRow[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [quoteErr, setQuoteErr] = useState<string | null>(null);
+  const [quoteNote, setQuoteNote] = useState<string | null>(null);
   const [missing, setMissing] = useState<string[]>([]);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
@@ -26,6 +27,7 @@ export function WatchlistView({
       const d = await api.watchlist();
       setRows(d.rows);
       setQuoteErr(d.quote_error);
+      setQuoteNote(d.quote_note ?? null);
       setMissing(d.missing);
       setErr(null);
     } catch (e) {
@@ -88,6 +90,9 @@ export function WatchlistView({
             批量报价取不到（{quoteErr}）。列表仍显示已保存的标的，价格列留空 —— 不补 0。
           </div>
         ) : null}
+        {quoteNote ? (
+          <div className="warn-bar">{quoteNote}</div>
+        ) : null}
         {missing.length ? (
           <div className="warn-bar">
             源未返回这些代码的报价：{missing.join("、")}
@@ -149,7 +154,7 @@ export function WatchlistView({
 
       <div className="muted tiny">
         自选池存在本机 DuckDB（不联网、不上传）；<b>股票与基金同池</b>，
-        点股票进行情页、点场外基金进基金页。基金用 `of` 前缀区分同码
+        点股票进行情页、点场外基金进基金页。基金用 <b>of</b> 前缀区分同码
         （000001 平安银行 / of000001 华夏成长），两者可以同时存在于自选。
       </div>
     </div>

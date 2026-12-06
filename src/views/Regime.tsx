@@ -87,7 +87,11 @@ export function RegimeView() {
               {lights.lit} / {lights.available} 盏亮
             </Badge>
             {lights.errors.length ? (
-              <span className="muted tiny">{lights.errors.length} 项取数失败</span>
+              // 只说"1 项取数失败"等于没说：用户没法判断这条结论缺了哪块依据。
+              // 把失败的灯名点出来，原始报错放 title 里供排查。
+              <span className="muted tiny" title={lights.errors.join("；")}>
+                {lights.lights.filter((l) => !l.available).map((l) => l.name).join("、") || "部分指标"} 取数失败
+              </span>
             ) : null}
           </span>
         }

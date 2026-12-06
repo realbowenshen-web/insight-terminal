@@ -363,3 +363,30 @@ def test_compare_needs_common_dates(monkeypatch):
     assert out["errors"] == []
     assert len(out["items"][0]["nav"]) == len(out["items"][1]["nav"]) == 20
     assert out["window"]["start"] == b[0]["date"]
+
+
+# --------------------------------------------------------------- 经理规模解析
+
+def test_manager_size_parses_unit_and_count():
+    """源里是 "399.10亿(23只基金)" 这一句话，不是数字。
+
+    直接透传给前端，前端的数值格式化会拿到字符串 → `toFixed` 抛错 →
+    整个 React 树卸载 → **用户看到白屏**（实测）。必须在这里拆干净。
+    """
+    assert funds._manager_size("399.10亿(23只基金)") == (399.1, 23, "399.10亿(23只基金)")
+
+
+def test_manager_size_handles_wan_unit():
+    """"万"要换算成"亿"，否则 12.5 万会被当成 12.5 亿，量级差一万倍。"""
+    size, count, _ = funds._manager_size("12.5万")
+    assert size == pytest.approx(0.00125)
+    assert count is None
+
+
+def test_manager_size_returns_none_not_zero():
+    """解析不出来必须是 null。补 0 会在界面上写成"在管规模 0 亿"，
+    等于告诉用户这位经理没管过钱——假数据比缺数据更伤人。"""
+    assert funds._manager_size(None) == (None, None, None)
+    assert funds._manager_size("") == (None, None, None)
+    assert funds._manager_size("abc")[0] is None
+    assert funds._manager_size(123)[0] is None

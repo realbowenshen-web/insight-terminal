@@ -7,8 +7,17 @@ import {
 import { fmt, money, pct, pctPlain } from "../lib/format";
 
 type Book = "real" | "paper";
+type Side = "buy" | "sell" | "dividend" | "split";
 
 const STRATEGY_HINTS = ["手动", "质量成长", "情绪底", "多策略投票", "定投"];
+
+/** 方向的中文名与颜色。分红/送转不是成交，颜色不能跟"涨跌"混在一起。 */
+const SIDE_LABEL: Record<Side, string> = {
+  buy: "买入", sell: "卖出", dividend: "分红", split: "送转",
+};
+const SIDE_TONE: Record<Side, string> = {
+  buy: "up", sell: "down", dividend: "flat", split: "flat",
+};
 
 function todayLocal(): string {
   const d = new Date();
@@ -17,7 +26,7 @@ function todayLocal(): string {
 }
 
 const BLANK = {
-  trade_date: todayLocal(), code: "", side: "buy" as "buy" | "sell",
+  trade_date: todayLocal(), code: "", side: "buy" as Side,
   price: "", shares: "", fee: "", strategy: "", note: "",
 };
 
@@ -35,6 +44,15 @@ export function JournalPanel({
   const [loading, setLoading] = useState(true);
   const [form, setForm] = useState({ ...BLANK });
   const [busy, setBusy] = useState(false);
+  // 对账单导入：默认收起。手工记三五十笔是折磨，但把一整块输入框摆在
+  // 首屏会把"记一笔"挤下去，所以用折叠面板。
+  const [impOpen, setImpOpen] = useState(false);
+  const [impText, setImpText] = useState("");
+  const [impBusy, setImpBusy] = useState(false);
+  const [impRes, setImpRes] = useState<{
+    imported: number; failed: number; rows: number;
+    errors: { line: number | null; reason: string; raw: string }[];
+  } | null>(null);
 
   const load = useCallback(async (b: Book) => {
     setLoading(true);
@@ -51,8 +69,10 @@ export function JournalPanel({
   useEffect(() => { void load(book); }, [book, load]);
 
   const add = async () => {
-    const price = Number(form.price), shares = Number(form.shares);
-    if (!form.code.trim() || !(price > 0) || !(shares > 0)) return;
+    const isSplit = form.side === "split";
+    const price = isSplit ? 0 : Number(form.price);
+    const shares = Number(form.shares);
+    if (!form.code.trim() || (isSplit ? !(shares > 0) : !(price > 0) || !(shares > 0))) return;
     setBusy(true);
     try {
       await api.journalAdd({
@@ -62,9 +82,9 @@ export function JournalPanel({
         strategy: form.strategy.trim() || null,
         note: form.note.trim() || null,
       });
-      notify(`已记录 ${form.side === "buy" ? "买入" : "卖出"} ${form.code.trim()} ${shares}`,
+      notify(`已记录 ${form.trade_date} ${SIDE_LABEL[form.side]} ${form.code.trim()}`,
         "ok");
-      setForm({ ...BLANK, trade_date: form.trade_date });
+      setForm({ ...BLANK, trade_date: form.trade_date, side: form.side });
       await load(book);
     } catch (e) {
       notify(e instanceof Error ? e.message : String(e), "warn");
@@ -82,13 +102,44 @@ export function JournalPanel({
     }
   };
 
+  const doImport = async () => {
+    if (!impText.trim()) return;
+    setImpBusy(true);
+    try {
+      const r = await api.journalImport(impText, book);
+      setImpRes({ imported: r.imported, failed: r.failed, rows: r.rows,
+        errors: r.errors });
+      notify(`导入 ${r.imported} 行${r.failed ? `，${r.failed} 行未写入` : ""}`,
+        r.failed ? "warn" : "ok");
+      await load(book);
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e), "warn");
+    } finally {
+      setImpBusy(false);
+    }
+  };
+
+  const pickFile = async (f: File | null) => {
+    if (!f) return;
+    // 券商导出的对账单常是 GBK：按 UTF-8 硬读会出现一片乱码，
+    // 而乱码会让"日期/代码"列全认不出，用户只看到"没有解析出任何记录"。
+    const buf = await f.arrayBuffer();
+    const utf8 = new TextDecoder("utf-8").decode(buf);
+    const txt = utf8.includes("\ufffd") ? new TextDecoder("gbk").decode(buf) : utf8;
+    setImpText(txt);
+    setImpRes(null);
+  };
+
   const curve = useMemo(
     () => (data?.curve ?? []).map((c) => ({ date: c.date, value: c.value })), [data]);
   const bench = data?.benchmark;
   const hasBench = !bench?.error && (bench?.curve?.length ?? 0) > 1;
   const s = data?.summary;
-  const canAdd = Boolean(form.code.trim()) && Number(form.price) > 0
-    && Number(form.shares) > 0 && Boolean(form.trade_date);
+  const canAdd = Boolean(form.code.trim())
+    && (form.side === "split"
+      ? Number(form.shares) > 0
+      : Number(form.price) > 0 && Number(form.shares) > 0)
+    && Boolean(form.trade_date);
 
   const head = (
     <div className="row between" style={{ marginBottom: 12 }}>
@@ -121,15 +172,23 @@ export function JournalPanel({
             placeholder="代码：600519 / sh510300 / of000001"
             onChange={(e) => setForm({ ...form, code: e.target.value })} />
           <select className="minput" style={{ width: 82 }} value={form.side}
-            onChange={(e) => setForm({ ...form, side: e.target.value as "buy" | "sell" })}>
+            onChange={(e) => setForm({ ...form, side: e.target.value as Side })}>
             <option value="buy">买入</option>
             <option value="sell">卖出</option>
+            <option value="dividend">分红</option>
+            <option value="split">送转</option>
           </select>
-          <input style={{ flex: "1 1 90px" }} value={form.price} placeholder="成交价"
+          <input style={{ flex: "1 1 90px" }} value={form.price}
+            disabled={form.side === "split"}
+            placeholder={form.side === "dividend" ? "每股派息"
+              : form.side === "split" ? "无价格" : "成交价"}
             onChange={(e) => setForm({ ...form, price: e.target.value })} />
-          <input style={{ flex: "1 1 90px" }} value={form.shares} placeholder="股数/份额"
+          <input style={{ flex: "1 1 90px" }} value={form.shares}
+            placeholder={form.side === "dividend" ? "参与份额"
+              : form.side === "split" ? "新增份额" : "股数/份额"}
             onChange={(e) => setForm({ ...form, shares: e.target.value })} />
-          <input style={{ flex: "1 1 80px" }} value={form.fee} placeholder="费用"
+          <input style={{ flex: "1 1 80px" }} value={form.fee}
+            placeholder={form.side === "dividend" ? "红利税" : "费用"}
             onChange={(e) => setForm({ ...form, fee: e.target.value })} />
           <input style={{ flex: "1 1 110px" }} value={form.strategy} placeholder="策略标签"
             list="journal-strategies"
@@ -146,8 +205,72 @@ export function JournalPanel({
           费用填佣金 + 印花税合计，买入时计入成本、卖出时从收入里扣。
           策略标签用于统计「照这个做法到底赚不赚」，留空也行，会归到「未标注」。
         </div>
+        {form.side === "dividend" || form.side === "split" ? (
+          <div className="muted tiny mt8">
+            {form.side === "dividend"
+              ? "分红：价格填每股派息（税前），数量填参与分红的份额，费用填红利税。分红计入已实现收益，不改持仓成本。"
+              : "送转：数量填新增的份额（10 送 5、持有 1000 股就填 500）。成本总额不变，每股成本自动摊薄。"}
+          </div>
+        ) : null}
       </Panel>
 
+      <Panel
+        title="从对账单导入"
+        extra={
+          <button className="link-btn" onClick={() => setImpOpen(!impOpen)}>
+            {impOpen ? "收起" : "展开"}
+          </button>
+        }
+      >
+        {!impOpen ? (
+          <div className="muted tiny">
+            一整年的成交，手抄几十笔容易抄错日期与费用。把券商导出的 CSV 整段粘进来，
+            逐行校验后入库：方向写「买入 / 卖出 / 分红 / 送转」，列名认中文表头。
+          </div>
+        ) : (
+          <>
+            <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+              <input type="file" accept=".csv,.txt,text/csv"
+                onChange={(e) => void pickFile(e.target.files?.[0] ?? null)} />
+              <button className="btn" onClick={doImport} disabled={impBusy || !impText.trim()}>
+                {impBusy ? "导入中…" : "开始导入"}
+              </button>
+              <button className="link-btn" onClick={() => { setImpText(""); setImpRes(null); }}>
+                清空
+              </button>
+            </div>
+            <textarea
+              className="minput mt8"
+              style={{ width: "100%", height: 132, fontFamily: "monospace", fontSize: 12 }}
+              placeholder={"日期,代码,方向,价格,数量,费用,策略,备注\n2026-01-05,600519,买入,1513.00,100,5,质量成长,建仓"}
+              value={impText}
+              onChange={(e) => { setImpText(e.target.value); setImpRes(null); }}
+            />
+            <div className="muted tiny mt8">
+              列顺序：日期、代码、方向、价格、数量、费用，后两列（策略、备注）可省。
+              没有表头时按这个位置解析。单次最多 500 行。
+            </div>
+            {impRes ? (
+              <div className={impRes.failed ? "warn-bar mt12" : "note-bar mt12"}>
+                读入 {impRes.rows} 行，成功 {impRes.imported} 行
+                {impRes.failed ? `，未写入 ${impRes.failed} 行` : ""}。
+                {impRes.errors.length ? (
+                  <div className="mt8">
+                    {impRes.errors.slice(0, 8).map((e, i) => (
+                      <div key={i}>
+                        · {e.line ? `第 ${e.line} 行：` : ""}{e.reason}
+                        {e.raw ? `（${e.raw}）` : ""}
+                      </div>
+                    ))}
+                    {impRes.errors.length > 8
+                      ? <div>· 另有 {impRes.errors.length - 8} 行同类问题未列出</div> : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </>
+        )}
+      </Panel>
       {loading && !data ? <Loading text="正在按成交流水重算账本…" /> : null}
       {!loading && !data ? <ErrorBox error={err} onRetry={() => void load(book)} /> : null}
 
@@ -211,6 +334,9 @@ export function JournalPanel({
               总盈亏 = 已实现 + 浮动，占总买入额
               {s.total_pnl_pct === null ? "—" : ` ${pct(s.total_pnl_pct * 100)}`}；
               当前净投入（买入 − 卖出回收）{money(s.invested)}。
+              {s.dividends
+                ? ` 已实现里有 ${money(s.dividend_income)} 来自 ${s.dividends} 笔现金分红。`
+                : ""}
             </div>
             {s.profit_factor === null && s.closed_count > 0 ? (
               <div className="muted tiny mt8">
@@ -429,7 +555,7 @@ export function JournalPanel({
               <table className="tbl metric-tbl">
                 <thead>
                   <tr>
-                    <th>成交日</th><th>标的</th><th>方向</th><th>价格</th>
+                    <th>成交日</th><th>标的</th><th>方向</th><th>价格/派息</th>
                     <th>数量</th><th>费用</th><th>金额</th><th>策略</th><th></th>
                   </tr>
                 </thead>
@@ -442,14 +568,17 @@ export function JournalPanel({
                         <div className="cell-code">{t.market}{t.code}</div>
                       </td>
                       <td>
-                        <span className={t.side === "buy" ? "up" : "down"}>
-                          {t.side === "buy" ? "买入" : "卖出"}
-                        </span>
+                        <span className={SIDE_TONE[t.side]}>{SIDE_LABEL[t.side]}</span>
                       </td>
-                      <td className="num">{fmt(t.price, 3)}</td>
+                      <td className="num">{t.side === "split" ? "—" : fmt(t.price, 3)}</td>
                       <td className="num">{fmt(t.shares, 0)}</td>
                       <td className="num muted">{t.fee ? money(t.fee) : "—"}</td>
-                      <td className="num muted">{money(t.price * t.shares)}</td>
+                      <td className="num muted">
+                        {t.side === "split" ? "—"
+                          : t.side === "dividend"
+                            ? money(t.price * t.shares - t.fee)
+                            : money(t.price * t.shares)}
+                      </td>
                       <td className="muted tiny">{t.strategy ?? "—"}</td>
                       <td>
                         <button className="link-btn danger"

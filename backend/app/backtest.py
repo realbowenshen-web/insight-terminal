@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
@@ -78,6 +79,15 @@ class BacktestResult:
     stats: dict
     oos_stats: dict | None = None
     warnings: list[str] = field(default_factory=list)
+    #: 因"买不起一手"而没成交的信号次数，以及观察到的一手成本。
+    #: 单给一句告警文字，前端没法一键把本金调到够用 —— 用户只能读完再去改输入框，
+    #: 而"结果全是 0 笔成交"本身看起来像策略没信号，很容易被误读。
+    lot_blocked: int = 0
+    min_lot_cost: float = 0.0
+    #: 让"一手买得起"所需的**初始本金**。它不等于一手成本：策略按权重下单时
+    #: budget = 现金 × 权重 × 单票上限，权重 0.3 的策略要 3 倍本金才买得起同一手。
+    #: 只报"一手 15 万"会让用户把本金调到 15 万后依然零成交 —— 那比不提示更伤人。
+    lot_cash_needed: float = 0.0
 
 
 # ---------------- 涨跌停判定 ----------------
@@ -102,6 +112,24 @@ def _limit_price(prev_close: float, pct: float, up: bool) -> float:
 
 # 策略函数：接收历史 bar 序列与当前位置，返回目标仓位比例 0~1
 StrategyFn = Callable[[Sequence[Bar], int, dict], float]
+
+
+# ---------------- 一手成本的告警文案 ----------------
+
+def _lot_warning(blocked: int, min_lot: float, need: float, cash: float,
+                 bought: bool) -> str:
+    """"买不起一手"要说清是**哪一种**，因为两种的解法完全不同。
+
+    - 一笔都没成交：本金不够，把本金调到 `need` 就能跑出结果；
+    - 已经成交过：本金够用，被挡的是"卖出后价格上行，手里的现金接不上一手"。
+      这时再劝用户加本金是误导 —— 加了会改变复利路径，等于换一道题重做。
+    """
+    if bought:
+        return (f"另有 {blocked} 次信号因当时现金不足一手未成交"
+                f"（卖出后价格上行，现金接不上一手）；已成交部分的统计不受影响。")
+    return (f"共 {blocked} 次信号因资金不足一手未成交：该股一手约 "
+            f"¥{min_lot:,.0f} 起，初始资金仅 ¥{cash:,.0f}。"
+            f"把初始资金调到 ¥{need:,.0f} 以上再回测，否则结果只是空仓对照。")
 
 
 # ---------------- 引擎 ----------------
@@ -150,6 +178,7 @@ class Backtester:
         last_close: float | None = None
         lot_blocked = 0                 # 资金不足一手而未成交的次数
         min_lot_cost = 0.0              # 观察到的最低"一手成本"，用于写清原因
+        lot_cash_needed = 0.0           # 要买得起这一手，初始本金至少多少
 
         n = len(bars)
         split_idx = int(n * cfg.train_ratio)
@@ -201,6 +230,22 @@ class Backtester:
                             lot_blocked += 1
                             lot = price * 100
                             min_lot_cost = lot if min_lot_cost == 0 else min(min_lot_cost, lot)
+                            # 一手要花多少钱 ≠ 本金要多少钱：下单金额被
+                            # `现金 × 权重 × 单票上限` 卡着，权重 0.3 的策略
+                            # 得有 3 倍本金才买得起同一手。这里按同一公式反推。
+                            ratio = pending.get("weight", 1.0) * cfg.risk.max_position_pct
+                            if ratio > 0:
+                                need = (lot + self._buy_fee(lot)) / ratio
+                                # 向上取整到百元再留一百元余量：滑点会让实际成交价
+                                # 高于这里算的价，"刚好够"等于买不起 —— 用户照着
+                                # 按钮上的数字改完还是零成交，这个提示就成了假答案。
+                                need = math.ceil(need / 100.0) * 100 + 100
+                                # 取**最大**而不是最小：一轮回测里价格会变，取最小
+                                # 只能解锁最便宜的那个买点，用户点完按钮还剩一堆
+                                # "资金不足"（实测 12.54 万点完变成 13.08 万），
+                                # 变成反复加钱的无底洞。取最大 = 一次点完。
+                                lot_cash_needed = (need if lot_cash_needed == 0
+                                                   else max(lot_cash_needed, need))
                     elif side == "sell" and shares > 0:
                         price = self._fill_price(bar.open, "sell")
                         amt = shares * price
@@ -303,15 +348,17 @@ class Backtester:
         if gap_days:
             self._warn(f"回测区间内共 {gap_days} 天无收盘价（按上一有效值计）")
         if lot_blocked:
-            self._warn(
-                f"共 {lot_blocked} 次信号因资金不足一手未成交：该股一手约 "
-                f"¥{min_lot_cost:,.0f}，初始资金仅 ¥{cfg.initial_cash:,.0f}。"
-                f"把初始资金调到 ¥{min_lot_cost:,.0f} 以上再回测，否则结果只是空仓对照。"
-            )
+            self._warn(_lot_warning(lot_blocked, min_lot_cost,
+                                    lot_cash_needed or min_lot_cost,
+                                    cfg.initial_cash,
+                                    any(t.action == "buy" for t in trades)))
 
         return BacktestResult(equity_curve=equity_curve, trades=trades,
                               stats=stats, oos_stats=oos_stats,
-                              warnings=list(self.warnings))
+                              warnings=list(self.warnings),
+                              lot_blocked=lot_blocked,
+                              min_lot_cost=round(min_lot_cost, 2),
+                              lot_cash_needed=round(lot_cash_needed, 2))
 
     def _warn(self, msg: str) -> None:
         if msg not in self.warnings:

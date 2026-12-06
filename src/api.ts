@@ -278,6 +278,8 @@ export interface BacktestResult {
     amount: number; fee: number; reason: string; pnl: number | null;
   }[];
   warnings: string[];
+  /** 因"买不起一手"而未成交的信号次数，以及观察到的一手成本（元）。 */
+  lot?: LotInfo;
   config: Record<string, number | null>;
   as_of: string;
 }
@@ -285,6 +287,23 @@ export interface BacktestResult {
 export interface StrategyMeta {
   key: string; name: string; desc: string;
   params: Record<string, number>;
+  /** 出自哪套体系（如"洞见财富 App · 情绪模块"），非内置来源为 null */
+  origin?: string | null;
+}
+
+export interface StrategyEvent {
+  date: string; side: "buy" | "sell"; price: number;
+  /** 触发后 N 根的涨跌幅；不足 N 根为 null，不拿"至今涨幅"冒充 */
+  after: number | null; lookahead: number;
+}
+
+export interface StrategyEvents {
+  symbol: string; strategy: string; name: string;
+  params: Record<string, number>;
+  bars: number; total: number; lookahead: number;
+  /** 触发后上涨的买点占比；没有已到期的买点为 null */
+  hit_rate: number | null;
+  events: StrategyEvent[];
 }
 
 export interface BacktestBatchRow {
@@ -294,8 +313,21 @@ export interface BacktestBatchRow {
   stats: BacktestStats | null;
   oos_stats: BacktestStats | null;
   warnings: string[];
+  /** 因"买不起一手"而未成交的信号次数，以及观察到的一手成本（元）。 */
+  lot?: LotInfo;
   equity: { date: string; equity: number }[];
   error?: string;
+}
+
+/** 一手成本。只给一句告警文字，用户只能读完再自己改输入框；
+ *  结构化之后界面才能直接给「把本金调到够一手」的按钮。
+ *
+ *  `cost` 是一手多少钱，`cash` 是**要买得起这一手所需的初始本金** ——
+ *  策略按权重下单时这两者差好几倍，按钮必须用后者，否则点了仍然零成交。 */
+export interface LotInfo {
+  blocked: number;
+  cost: number;
+  cash: number;
 }
 
 export interface BacktestBatchResult {
@@ -410,7 +442,12 @@ export interface FundDetail {
   } | null;
   managers?: {
     name: string; star: number | null; work_time: string | null;
-    fund_size: number | null; score: number | null;
+    /** 在管规模，单位**亿元**。源里是 "399.10亿(23只基金)" 这种带单位的句子，
+     *  后端已拆成数字；解析不出为 null。 */
+    fund_size: number | null;
+    fund_count: number | null;
+    fund_size_text: string | null;
+    score: number | null;
     tenure_vs?: { name: string; ret: number | null }[];
   }[];
   asset_allocation?: {
@@ -750,13 +787,17 @@ export interface PortfolioResult {
 
 // ---------------- 交易账本 ----------------
 
-/** 一笔成交。`trade_date` 是成交日，不是录入日。 */
+/** 一笔记录。
+ *
+ * `buy` / `sell` 是成交；`dividend` 是**现金分红**（`price` = 每股派息，`fee` = 红利税）；
+ * `split` 是**送转股**（`shares` = 新增份额，`price` 存 0）。
+ */
 export interface Trade {
   id: number;
   book: "real" | "paper";
   trade_date: string;
   code: string; market: string; kind: string; name: string | null;
-  side: "buy" | "sell";
+  side: "buy" | "sell" | "dividend" | "split";
   price: number; shares: number; fee: number;
   strategy: string | null; note: string | null;
   created_at: string;
@@ -771,6 +812,8 @@ export interface LedgerPosition {
   market_value: number | null;
   pnl: number | null; pnl_pct: number | null;
   strategy: string | null;
+  /** 该标的累计收到的现金分红（元） */
+  dividend: number;
   priced: boolean;
 }
 
@@ -785,9 +828,15 @@ export interface ClosedLot {
 
 export interface LedgerSummary {
   trades: number; buys: number; sells: number;
+  dividends: number; splits: number;
   open_count: number; closed_count: number;
   market_value: number | null; open_cost: number | null;
-  unrealized: number | null; realized: number;
+  unrealized: number | null;
+  /** 已实现 = 卖出结转盈亏 + 现金分红 */
+  realized: number;
+  /** 其中卖出结转的部分；`realized − realized_trade` 就是分红 */
+  realized_trade: number;
+  dividend_income: number;
   invested: number; gross_buys: number;
   total_pnl: number | null; total_pnl_pct: number | null;
   win_count: number; lose_count: number;
@@ -928,6 +977,9 @@ export const api = {
     req<{ rows: BacktestRunRow[] }>("/api/backtest/runs" + qs({ limit })),
 
   strategies: () => req<{ rows: StrategyMeta[] }>("/api/strategies"),
+  strategyEvents: (symbol: string, strategy: string, lookahead = 5, limit = 12) =>
+    req<StrategyEvents>("/api/strategy/events" +
+      qs({ symbol, strategy, lookahead, limit })),
 
   search: (q: string, limit = 20) =>
     req<SearchResult>("/api/search" + qs({ q, limit })),
@@ -938,7 +990,8 @@ export const api = {
   timingMarket: () => req<{ breadth: Breadth; as_of: string }>("/api/timing/market"),
 
   watchlist: () =>
-    req<{ rows: WatchRow[]; quote_error: string | null; missing: string[];
+    req<{ rows: WatchRow[]; quote_error: string | null;
+      quote_note?: string | null; missing: string[];
       as_of: string }>("/api/watchlist"),
 
   watchAdd: (key: string, note?: string) =>
@@ -1019,11 +1072,22 @@ export const api = {
 
   journalAdd: (t: {
     book: "real" | "paper"; trade_date: string; code: string;
-    side: "buy" | "sell"; price: number; shares: number;
+    side: "buy" | "sell" | "dividend" | "split";
+    price: number; shares: number;
     fee?: number; strategy?: string | null; note?: string | null;
   }) => req<{ ok: boolean; trade: Trade }>("/api/journal/trades", {
     method: "POST", body: JSON.stringify(t),
   }),
+
+  /** 对账单导入：整段 CSV 文本。逐行入库，坏行只跳过自己不连累别人。 */
+  journalImport: (text: string, book: "real" | "paper" = "real") =>
+    req<{
+      book: string; imported: number; failed: number; rows: number;
+      errors: { line: number | null; reason: string; raw: string }[];
+      note: string;
+    }>("/api/journal/import", {
+      method: "POST", body: JSON.stringify({ text, book }),
+    }),
 
   journalDelete: (id: number, book: "real" | "paper" = "real") =>
     req<{ ok: boolean; deleted: number }>(

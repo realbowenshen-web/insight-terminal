@@ -222,3 +222,100 @@ class _FakeResp:
         if self._data is None:
             raise ValueError("not json")
         return self._data
+
+
+# ---------------------------------------------------------------- 批量报价兜底
+
+def _sina_hq_text(names_prices: list[tuple[str, str, float, float]]) -> str:
+    """新浪 `var hq_str_sh600519="..."` 报文（GBK，逗号分段）。
+
+    字段顺序是接口死约定：0 名称 / 1 今开 / 2 昨收 / 3 现价 / 4 最高 / 5 最低 /
+    8 成交量 / 9 成交额。
+    """
+    lines = []
+    for sym, name, price, prev in names_prices:
+        parts = [name, f"{prev:.2f}", f"{prev:.2f}", f"{price:.2f}",
+                 f"{price + 1:.2f}", f"{price - 1:.2f}", "0", "0", "1234567", "9876543.0"]
+        lines.append(f'var hq_str_{sym}="{",".join(parts)}";')
+    return "\n".join(lines) + "\n"
+
+
+class _HqResp:
+    def __init__(self, text: str, status: int = 200):
+        self.status_code = status
+        self.content = text.encode("gbk")
+
+    def json(self):
+        raise ValueError("not json")
+
+
+def test_quotes_sina_batch_parses_multiple_symbols(monkeypatch):
+    """一次请求解析多只，且逗号不能被 URL 编码掉。
+
+    守卫要点：把 `_http_get` 的调用改回 `params={"list": ...}`，requests 会把
+    逗号转成 %2C，新浪把它当成一个不存在的代码返回空串 —— 状态码还是 200，
+    自选页却整列横杠（实测踩过）。
+    """
+    text = _sina_hq_text([("sh600519", "贵州茅台", 1513.0, 1485.0),
+                          ("sz000001", "平安银行", 12.19, 12.10)])
+    seen: dict = {}
+
+    def fake_get(url, params=None, **kw):
+        seen["url"] = url
+        seen["params"] = params
+        return _HqResp(text)
+
+    monkeypatch.setattr(sources, "_http_get", fake_get)
+    out = sources.fetch_quotes_sina([("600519", "sh"), ("000001", "sz")])
+    assert [r["code"] for r in out["rows"]] == ["600519", "000001"]
+    assert out["missing"] == []
+    assert out["rows"][0]["price"] == 1513.0
+    assert out["rows"][0]["change_pct"] == pytest.approx(1.89, abs=0.01)
+    # 逗号必须留在 URL 里
+    assert "list=sh600519,sz000001" in seen["url"]
+    assert seen["params"] is None
+
+
+def test_quotes_sina_reports_missing_codes(monkeypatch):
+    """源少给一只必须回传到 missing，不能静默吞掉。"""
+    text = _sina_hq_text([("sh600519", "贵州茅台", 1513.0, 1485.0)])
+    monkeypatch.setattr(sources, "_http_get", lambda *a, **k: _HqResp(text))
+    out = sources.fetch_quotes_sina([("600519", "sh"), ("000001", "sz")])
+    assert out["missing"] == ["000001"]
+
+
+def test_fetch_quotes_falls_back_to_sina_when_eastmoney_rejected(monkeypatch):
+    """东财批量端点整段被拒 ⇒ 换新浪批量，并把"降级"说出来。
+
+    2026-12-06 实测东财 ulist 与 push2his 同时 RemoteDisconnected；没有兜底时
+    自选页只剩一列横杠，用户会以为平台坏了。
+    """
+    text = _sina_hq_text([("sh600519", "贵州茅台", 1513.0, 1485.0)])
+
+    def bad_json(*a, **k):
+        raise SourceError("eastmoney", "网络失败: RemoteDisconnected")
+
+    monkeypatch.setattr(sources, "_get_json", bad_json)
+    monkeypatch.setattr(sources, "_http_get", lambda *a, **k: _HqResp(text))
+    out = sources.fetch_quotes(["600519"])
+    assert out["source"] == "sina"
+    assert out["rows"][0]["source"] == "sina"
+    assert "新浪" in out["note"]
+    # 该源不提供的字段必须是 None，不能补 0
+    assert out["rows"][0]["volume_ratio"] is None
+    assert out["rows"][0]["pe"] is None
+
+
+def test_fetch_quotes_reports_both_failures(monkeypatch):
+    """两家都挂：两条原因都要报，用户才知道不是"这只票没行情"。"""
+    def bad_json(*a, **k):
+        raise SourceError("eastmoney", "网络失败")
+
+    def bad_get(*a, **k):
+        return _HqResp("", status=503)
+
+    monkeypatch.setattr(sources, "_get_json", bad_json)
+    monkeypatch.setattr(sources, "_http_get", bad_get)
+    with pytest.raises(SourceError) as ei:
+        sources.fetch_quotes(["600519"])
+    assert "eastmoney" in str(ei.value) and "sina" in str(ei.value)

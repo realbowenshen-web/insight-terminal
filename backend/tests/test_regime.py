@@ -214,3 +214,48 @@ def test_long_daily_reports_both_failures(monkeypatch):
         regime._long_daily("399006", "sz", "2016-01-01")
     msg = str(ei.value)
     assert "腾讯" in msg and "搜狐" in msg      # 两家都点名，不吞掉原因
+
+
+def test_csi_full_retries_once_before_giving_up(monkeypatch):
+    """中证官网单次失败要重试，不能一次抖动就让整块界面空掉。"""
+    calls = {"n": 0}
+
+    def fake_fetch(code):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise regime.RegimeError("中证指数官网 HTTP 502")
+        return [("2026-12-04", 100.0)]
+
+    monkeypatch.setattr(regime, "_csi_fetch", fake_fetch)
+    monkeypatch.setattr(regime, "_read_cache", lambda name: None)
+    monkeypatch.setattr(regime, "_write_cache", lambda name, rows: None)
+    assert regime._csi_full("000922") == [("2026-12-04", 100.0)]
+    assert calls["n"] == 2
+
+
+def test_style_rotation_falls_back_to_tencent_when_csi_is_down(monkeypatch):
+    """中证官网挂了，"风格轮动"不能整块消失。
+
+    实测血证：同一天三次契约校验里红过一次，报的正是 `style.ratio` 等字段缺失 ——
+    中证官网是单点，抖一下前端就看见一块空白，而腾讯有同一只指数可顶。
+    """
+    days = [f"2026-01-{i:02d}" for i in range(1, 32)]
+
+    def csi_down(code):
+        raise regime.RegimeError("中证指数官网 HTTP 502")
+
+    def fake_long(code, market, start):
+        if code == "399006":
+            return [(d, 2000.0 + i) for i, d in enumerate(days)]
+        assert (code, market) == ("000922", "sh"), "红利兜底必须打腾讯 sh000922"
+        return [(d, 1000.0 + i * 0.5) for i, d in enumerate(days)]
+
+    monkeypatch.setattr(regime, "_csi_full", csi_down)
+    monkeypatch.setattr(regime, "_long_daily", fake_long)
+    monkeypatch.setattr(regime, "MIN_SAMPLES", 5)
+
+    r = regime.style_rotation()
+    assert "error" not in r, r
+    assert r["ratio"] > 0 and r["zone"] in ("偏红利", "偏成长", "中性")
+    # 用了兜底就必须说清楚，不能让用户以为这就是中证官网的数
+    assert "腾讯" in r["source"] and "兜底" in r["note"]

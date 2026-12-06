@@ -1,4 +1,50 @@
-import { useState, type ReactNode } from "react";
+import { Component, useState, type ErrorInfo, type ReactNode } from "react";
+
+/** 视图级错误边界。
+ *
+ * React 18 里任何一个组件在渲染期抛错，React 会卸载**整棵树**——用户看到
+ * 的是纯白窗口，连导航都没了，还以为程序卡死。真实发生过：一处理不了的
+ * 字符串进了 `toFixed`，整页白掉。边界把爆炸关在内容区里，同时把原始报错
+ * 原文摆出来（不是"出错了"三个字），用户能直接截图反馈。
+ */
+export class ErrorBoundary extends Component<
+  { children: ReactNode; scope?: string; resetKey?: string },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    // 控制台留完整栈：打包版用户看不到 DevTools，但日志文件能带上。
+    console.error(`[${this.props.scope ?? "view"}] 渲染失败`, error, info.componentStack);
+  }
+
+  componentDidUpdate(prev: { resetKey?: string }) {
+    if (prev.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div className="error-box" style={{ margin: 16 }}>
+        <div className="row between">
+          <b>这块界面渲染失败了</b>
+          <button className="btn sm" onClick={() => this.setState({ error: null })}>重试</button>
+        </div>
+        <div className="tiny muted mt8">
+          页面其余部分仍可正常使用；切换左侧任意模块即可继续。
+        </div>
+        <div className="error-text tiny mt8">{this.state.error.message}</div>
+      </div>
+    );
+  }
+}
+
 
 export function Panel({
   title, extra, children, className, dense,
@@ -99,17 +145,20 @@ export function Segmented<T extends string>({
 export function Chg({
   value, digits = 2, suffix = "%",
 }: {
-  value: number | null | undefined;
+  value: unknown;
   digits?: number;
   suffix?: string;
 }) {
-  if (value === null || value === undefined || Number.isNaN(value)) {
-    return <span className="null">—</span>;
-  }
-  const cls = value > 0 ? "up" : value < 0 ? "down" : "flat";
+  const v = typeof value === "number" && Number.isFinite(value)
+    ? value
+    : typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))
+      ? Number(value)
+      : null;
+  if (v === null) return <span className="null">—</span>;
+  const cls = v > 0 ? "up" : v < 0 ? "down" : "flat";
   return (
     <span className={`num ${cls}`}>
-      {value > 0 ? "+" : ""}{value.toFixed(digits)}{suffix}
+      {v > 0 ? "+" : ""}{v.toFixed(digits)}{suffix}
     </span>
   );
 }

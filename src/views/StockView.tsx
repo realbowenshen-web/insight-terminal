@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   api, type Financials, type HolderResult, type MinuteData, type StockDetail,
-  type StockFlow, type StockValuation,
+  type StockFlow, type StockValuation, type StrategyEvents,
 } from "../api";
 import { CandleChart, IntradayChart } from "../components/Charts";
 import {
@@ -40,6 +40,22 @@ export function StockView({
   const [minuteErr, setMinuteErr] = useState<string | null>(null);
   const [fin, setFin] = useState<Financials | null>(null);
   const [finErr, setFinErr] = useState<string | null>(null);
+  // 策略历史触发：只在用户点开时取，一次一只策略，避免一进页面就打 11 个请求
+  const [openStrat, setOpenStrat] = useState<string | null>(null);
+  const [evMap, setEvMap] = useState<Record<string, StrategyEvents | string>>({});
+
+  const toggleEvents = async (key: string) => {
+    if (openStrat === key) { setOpenStrat(null); return; }
+    setOpenStrat(key);
+    if (evMap[key] && evMap[key] !== "loading") return;
+    setEvMap((m) => ({ ...m, [key]: "loading" }));
+    try {
+      const r = await api.strategyEvents(symbol, key);
+      setEvMap((m) => ({ ...m, [key]: r }));
+    } catch (e) {
+      setEvMap((m) => ({ ...m, [key]: e instanceof Error ? e.message : String(e) }));
+    }
+  };
 
   const load = useCallback(async (refresh = false) => {
     setLoading(true);
@@ -55,6 +71,12 @@ export function StockView({
   }, [symbol, limit]);
 
   useEffect(() => { void load(); }, [load]);
+
+  // 换标的：展开的策略和它的触发记录都属于上一只股票，必须一起清掉
+  useEffect(() => {
+    setOpenStrat(null);
+    setEvMap({});
+  }, [symbol]);
 
   useEffect(() => {
     let alive = true;
@@ -137,7 +159,24 @@ export function StockView({
   };
 
   if (loading && !data) return <Loading text={`正在取 ${symbol} 的行情与指标…`} />;
-  if (!data) return <ErrorBox error={err} onRetry={() => void load()} />;
+  if (!data) {
+    // 6 位代码撞进场外基金（008764 之类）时，这里必然拿不到日 K。
+    // 与其只报"取不到"，不如直接给一条去基金页的路——用户要的是那只基金。
+    const maybeFund = /^\d{6}$/.test(symbol);
+    return (
+      <div className="stack">
+        <ErrorBox error={err} onRetry={() => void load()} />
+        {maybeFund ? (
+          <div className="note-bar row between">
+            <span>{symbol} 若无股票/场内行情，可能是一只场外基金。</span>
+            <button className="btn sm" onClick={() => onPickFund(`of${symbol}`)}>
+              按场外基金查看
+            </button>
+          </div>
+        ) : null}
+      </div>
+    );
+  }
 
   const q = data.quote;
   const c = q?.change_pct ?? null;
@@ -390,18 +429,26 @@ export function StockView({
           )}
       </Panel>
 
-      <Panel title="策略信号（8 个策略对最新一根的判断）" className="span-6">
+      <Panel title={`策略信号（${data.signals.length} 个策略对最新一根的判断）`} className="span-6"
+        extra={<span className="muted tiny">点策略名看历史触发点</span>}>
         <div className="signal-grid">
           {data.signals.map((s) => (
             <div className="signal-item" key={s.key}>
               <div className="signal-top">
-                <span className="signal-name">{s.name}</span>
+                <button className="link-btn signal-title" onClick={() => void toggleEvents(s.key)}>
+                  {s.name}
+                </button>
                 {s.signal === "持有" ? <Badge tone="up">持有</Badge>
                   : s.signal === "空仓" ? <Badge tone="down">空仓</Badge>
                   : <Badge tone="warn" title={s.error ?? ""}>无法判定</Badge>}
               </div>
               <div className="signal-desc">{s.desc}</div>
               {s.error ? <div className="signal-err">{s.error}</div> : null}
+              {openStrat === s.key ? (
+                <div className="mt8">
+                  <EventList data={evMap[s.key]} />
+                </div>
+              ) : null}
             </div>
           ))}
         </div>
@@ -464,6 +511,54 @@ export function StockView({
           <button key={s} className="link-btn" onClick={() => onPick(s)}>{s}</button>
         ))}
       </div>
+    </div>
+  );
+}
+
+/** 策略的历史触发点。
+ *
+ * 只显示"当前持有/空仓"等于让用户每天来盯——他要看的是上次买点在哪天、
+ * 当时什么价、之后涨没涨。没有已到期样本时不给胜率，写"样本不足"。
+ */
+function EventList({ data }: { data: StrategyEvents | string | undefined }) {
+  if (data === "loading" || data === undefined) {
+    return <div className="tiny muted">正在回溯触发点…</div>;
+  }
+  if (typeof data === "string") {
+    return <div className="signal-err">{data}</div>;
+  }
+  if (data.total === 0) {
+    return (
+      <div className="tiny muted">
+        近 {data.bars} 根内没有触发。这条策略挑的是极值，本来就不常出。
+      </div>
+    );
+  }
+  return (
+    <div>
+      <div className="tiny muted">
+        近 {data.bars} 根内触发 {data.total} 次 ·{" "}
+        {data.hit_rate === null
+          ? "买点样本不足，暂不给胜率"
+          : `买点 ${data.lookahead} 日内上涨占比 ${pctPlain(data.hit_rate * 100, 0)}`}
+      </div>
+      <table className="tbl metric-tbl" style={{ marginTop: 6 }}>
+        <thead>
+          <tr><th>日期</th><th>方向</th><th>价格</th><th>{data.lookahead}日后</th></tr>
+        </thead>
+        <tbody>
+          {data.events.map((e) => (
+            <tr key={`${e.date}-${e.side}`}>
+              <td>{e.date}</td>
+              <td className={e.side === "buy" ? "up" : "down"}>
+                {e.side === "buy" ? "买点" : "卖点"}
+              </td>
+              <td className="num">{fmt(e.price)}</td>
+              <td><Chg value={e.after === null ? null : e.after * 100} /></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }

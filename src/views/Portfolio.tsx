@@ -112,7 +112,9 @@ export function PortfolioView({
   const conc = data.concentration;
   const m = data.metrics;
   const hasPositions = data.positions.length > 0;
-  const curve = data.curve.map((c) => ({ date: c.date, value: c.value }));
+  // 后端旧版本在空组合时回的是骨架不全的对象；这里再兜一层，
+  // 免得一次 sidecar 没跟上就把整页打成白屏。
+  const curve = (data.curve ?? []).map((c) => ({ date: c.date, value: c.value }));
   // 基准取不到时只画组合线 —— 绝不拿 0 或平线顶替，那会让人以为"基准没动"
   const bench = data.benchmark;
   const hasBench = !bench?.error && (bench?.curve?.length ?? 0) > 1;
@@ -243,7 +245,7 @@ export function PortfolioView({
             </div>
             {conc.alerts.length ? (
               <div className="warn-bar mt12">
-                {conc.alerts.map((a) => <div key={a}>· {a}</div>)}
+                {(conc.alerts ?? []).map((a) => <div key={a}>· {a}</div>)}
               </div>
             ) : (
               <div className="muted tiny mt8">未触发集中度告警（单只 ≤30%、前5大 ≤70%）。</div>
@@ -258,7 +260,7 @@ export function PortfolioView({
           <Panel title="行业 / 类别暴露" className="span-6">
             {data.industry.length ? (
               <div className="sector-list">
-                {data.industry.map((r) => (
+                {(data.industry ?? []).map((r) => (
                   <div className="sector-row" key={r.name}>
                     <div className="sector-name" title={r.name}>{r.name}</div>
                     <div className="sector-bar">
@@ -343,7 +345,7 @@ export function PortfolioView({
             <table className="tbl metric-tbl">
               <thead><tr><th>标的</th><th>权重</th><th>盈亏</th><th>收益率</th></tr></thead>
               <tbody>
-                {data.attribution.map((a) => (
+                {(data.attribution ?? []).map((a) => (
                   <tr key={a.code}>
                     <td>{a.name}</td>
                     <td className="num muted">{a.weight === null ? "—" : pctPlain(a.weight * 100, 1)}</td>
@@ -368,16 +370,16 @@ export function PortfolioView({
                     <thead>
                       <tr>
                         <th style={{ textAlign: "left" }}>标的</th>
-                        {data.correlation.names.map((n, i) => (
+                        {(data.correlation?.names ?? []).map((n, i) => (
                           <th key={i} title={n}>{n.length > 6 ? `${n.slice(0, 6)}…` : n}</th>
                         ))}
                       </tr>
                     </thead>
                     <tbody>
-                      {data.correlation.matrix.map((row, i) => (
+                      {(data.correlation?.matrix ?? []).map((row, i) => (
                         <tr key={i}>
                           <td style={{ textAlign: "left" }}>{data.correlation.names[i]}</td>
-                          {row.map((v, j) => (
+                          {(row ?? []).map((v, j) => (
                             <td key={j} className={
                               v === null ? "" : i === j ? "muted"
                                 : v > 0.8 ? "corr-hot" : v < 0 ? "corr-cold" : ""}>
@@ -392,7 +394,7 @@ export function PortfolioView({
                 {data.correlation.high_pairs.length ? (
                   <div className="warn-bar mt12">
                     <b>你的分散可能是假的：</b>
-                    {data.correlation.high_pairs.map((p) => (
+                    {(data.correlation?.high_pairs ?? []).map((p) => (
                       <div key={`${p.a}-${p.b}`}>· {p.a} 与 {p.b} 相关性 {p.corr.toFixed(2)}
                         —— 看着是两只，实际是同一个赌注下了两次</div>
                     ))}
@@ -423,7 +425,7 @@ export function PortfolioView({
                   <table className="tbl metric-tbl mt8">
                     <thead><tr><th>标的</th><th>PE</th><th>分位</th><th>判定</th></tr></thead>
                     <tbody>
-                      {data.valuation.rows.map((r) => (
+                      {(data.valuation?.rows ?? []).map((r) => (
                         <tr key={r.key}>
                           <td>{r.name}</td>
                           <td className="num">{fmt(r.pe)}</td>

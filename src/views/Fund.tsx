@@ -741,7 +741,9 @@ export function FundView({
                       </span>
                     </div>
                     <div className="tiny muted mt8">
-                      在管规模 {mg.fund_size === null ? "—" : `${fmt(mg.fund_size)} 亿`}
+                      在管规模 {typeof mg.fund_size === "number"
+                        ? `${fmt(mg.fund_size)} 亿${mg.fund_count ? `（${mg.fund_count} 只）` : ""}`
+                        : (mg.fund_size_text || "—")}
                       {mg.score !== null ? ` · 评分 ${fmt(mg.score, 1)}` : ""}
                     </div>
                     {mg.tenure_vs?.length ? (

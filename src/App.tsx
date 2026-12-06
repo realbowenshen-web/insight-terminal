@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type SearchHit } from "./api";
+import { ErrorBoundary } from "./components/ui";
+import { fmt, pct, trendClass } from "./lib/format";
 import { OverviewView } from "./views/Overview";
 import { WatchlistView } from "./views/Watchlist";
 import { StockView } from "./views/StockView";
@@ -146,6 +148,8 @@ export default function App() {
   const [q, setQ] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [openSearch, setOpenSearch] = useState(false);
+  const [activeHit, setActiveHit] = useState(0);
+  const [resolving, setResolving] = useState(false);
   const [appVersion, setAppVersion] = useState<string | null>(null);
 
   useEffect(() => {
@@ -184,6 +188,54 @@ export default function App() {
     else goStock(h.key);
   };
 
+  /** 回车提交。
+   *
+   * 6 位数字**不是**股票的同义词：`510300` 是 ETF、`008764` 是场外基金、
+   * `600519` 才是股票。旧版把 6 位一律当股票，搜基金就会撞进个股页，
+   * 个股页拿不到日 K 只能报错——用户看到的就是"搜了没反应"。
+   * 现在先问一次搜索结果，按 `exact` 命中的 `kind` 决定去哪个详情页。
+   */
+  const submitSearch = async () => {
+    const t = q.trim();
+    if (!t) return;
+    if (/^of\d{6}$/i.test(t)) { goFund(t.toLowerCase()); return; }
+    if (/^(sh|sz|bj)\d{6}$/i.test(t)) { goStock(t); return; }
+    if (/^\d{6}$/.test(t)) {
+      setResolving(true);
+      try {
+        const r = await api.search(t, 12);
+        const key = r.exact;
+        if (key) {
+          const hit = r.rows.find((h) => h.key === key);
+          if (hit) { goHit(hit); return; }
+          if (key.toLowerCase().startsWith("of")) { goFund(key.toLowerCase()); return; }
+          goStock(key);
+          return;
+        }
+        // 源里没有精确命中：只有一条就认它，多条则把下拉打开让用户自己选。
+        if (r.rows.length === 1) { goHit(r.rows[0]); return; }
+        if (r.rows.length === 0) {
+          notify(`没有找到「${t}」对应的股票、ETF 或基金`, "warn");
+          return;
+        }
+        setHits(r.rows);
+        setOpenSearch(true);
+      } catch {
+        // 搜索接口本身失败时按股票打开：个股页会把"取不到"的原因写出来，
+        // 比停在搜索框里什么都不发生要好。
+        goStock(t);
+      } finally {
+        setResolving(false);
+      }
+      return;
+    }
+    // 文字搜索（名称/拼音）：下拉里已经排好序，回车取高亮那一行。
+    // 键盘上下键能改高亮，所以不能固定取 hits[0]——否则用户按了三下↓，
+    // 回车却打开第一行，比不支持键盘还糟。
+    if (openSearch && hits[activeHit]) { goHit(hits[activeHit]); return; }
+    if (hits[0]) goHit(hits[0]);
+  };
+
   // 搜索防抖：1 个字符起搜，避免每敲一下就拉全市场
   useEffect(() => {
     const t = q.trim();
@@ -192,6 +244,7 @@ export default function App() {
       try {
         const r = await api.search(t, 12);
         setHits(r.rows);
+        setActiveHit(0);
         setOpenSearch(true);
       } catch {
         setHits([]);
@@ -244,36 +297,50 @@ export default function App() {
             <input
               className="search"
               value={q}
-              placeholder="搜股票、ETF、场外基金（600519 / 茅台 / 510300 / 创新药 / of000001）"
+              placeholder={resolving
+                ? "正在识别代码所属品种…"
+                : "搜股票、ETF、场外基金（600519 / 茅台 / 510300 / 创新药 / of000001）"}
               onChange={(e) => setQ(e.target.value)}
               onFocus={() => hits.length && setOpenSearch(true)}
               onBlur={() => window.setTimeout(() => setOpenSearch(false), 150)}
               onKeyDown={(e) => {
+                if (e.key === "Escape") { setOpenSearch(false); return; }
+                if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                  if (!hits.length) return;
+                  e.preventDefault();
+                  setOpenSearch(true);
+                  setActiveHit((i) => {
+                    const next = e.key === "ArrowDown" ? i + 1 : i - 1;
+                    // 到头回卷：自选池动辄几十条，按到第 40 行再想回第 1 行
+                    // 不该逼用户重新敲一遍搜索词。
+                    if (next < 0) return hits.length - 1;
+                    if (next >= hits.length) return 0;
+                    return next;
+                  });
+                  return;
+                }
                 if (e.key !== "Enter") return;
-                const t = q.trim();
-                if (/^(of|sh|sz|bj)\d{6}$/i.test(t)) {
-                  // 带前缀的一律按统一 key 处理：of 走基金，sh/sz 走个股页
-                  if (t.toLowerCase().startsWith("of")) goFund(t.toLowerCase());
-                  else goStock(t);
-                } else if (/^\d{6}$/.test(t)) {
-                  goStock(t);   // 纯 6 位默认当股票/场内，找不到可点下拉里的基金
-                } else if (hits[0]) goHit(hits[0]);
+                void submitSearch();
               }}
             />
             {openSearch && hits.length ? (
               <div className="search-drop">
-                {hits.map((h) => (
-                  <button key={h.key} className="search-hit" onMouseDown={() => goHit(h)}>
+                {hits.map((h, i) => (
+                  <button
+                    key={h.key}
+                    className={i === activeHit ? "search-hit active" : "search-hit"}
+                    onMouseEnter={() => setActiveHit(i)}
+                    onMouseDown={() => goHit(h)}
+                  >
                     <span className="hit-name">
                       {h.name}
                       <span className="hit-kind">{h.type_label}</span>
                     </span>
                     <span className="hit-code">{h.code}</span>
-                    <span className={`hit-pct ${(h.change_pct ?? 0) >= 0 ? "up" : "down"}`}>
-                      {h.change_pct === null ? "—"
-                        : `${h.change_pct > 0 ? "+" : ""}${h.change_pct.toFixed(2)}%`}
+                    <span className={`hit-pct ${trendClass(h.change_pct)}`}>
+                      {pct(h.change_pct)}
                     </span>
-                    <span className="hit-price">{h.price === null ? "—" : h.price.toFixed(3)}</span>
+                    <span className="hit-price">{fmt(h.price, 3)}</span>
                   </button>
                 ))}
               </div>
@@ -296,6 +363,7 @@ export default function App() {
         </header>
 
         <main className="content">
+          <ErrorBoundary scope={view} resetKey={`${view}:${symbol}:${fundKey ?? ""}`}>
           {view === "overview" ? (
             <OverviewView onPick={goStock} onPickFund={goFund}
               onGoto={(v) => setView(v)} />
@@ -336,6 +404,7 @@ export default function App() {
               ) : null
             } />
           ) : null}
+          </ErrorBoundary>
         </main>
       </div>
 

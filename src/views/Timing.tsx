@@ -103,7 +103,9 @@ export function TimingView() {
         extra={<Segmented options={INDICES} value={idx} onChange={setIdx} />}
       >
         {timingErr ? <ErrorBox error={timingErr} onRetry={() => void loadTiming(idx)} /> : null}
-        {loading && !timing ? <Loading text="正在跑 8 个策略…" /> : null}
+        {loading && !timing ? (
+          <Loading text="正在跑全部策略…" />
+        ) : null}
         {timing ? (
           <>
             <div className="timing-head">
@@ -169,7 +171,8 @@ export function TimingView() {
       </Panel>
 
       <div className="muted tiny">
-        方法说明：把 8 个策略分别喂给该指数日K，统计"当前判断为持有"的比例。
+        方法说明：把 {timing ? `${timing.total_strategies} 个` : "各个"}策略分别喂给该指数日K，
+        统计"当前判断为持有"的比例。
         比例高不代表一定涨，只说明多个独立规则同时站在同一边 —— 这是择时的参考，不是买卖指令。
       </div>
     </div>

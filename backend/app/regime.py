@@ -91,10 +91,25 @@ def _write_cache(name: str, rows: list[list]) -> None:
 
 
 def _csi_full(code: str) -> list[tuple[str, float]]:
-    """中证指数官网全历史日线。返回 [(YYYY-MM-DD, close)]，升序。"""
+    """中证指数官网全历史日线。返回 [(YYYY-MM-DD, close)]，升序。
+
+    **重试一次**：这个端点偶发单次失败（同一天实测三次契约校验里红了一次，
+    报的是"风格轮动整块缺字段"）。中证官网是单点，它抖一下整块界面就空白，
+    而这类抖动绝大多数在第二次请求就恢复 —— 让用户看到空白比多花两秒糟。
+    """
     cached = _read_cache(f"csi_{code}")
     if cached:
         return [(str(d), float(v)) for d, v in cached]
+    last: RegimeError | None = None
+    for _ in range(2):
+        try:
+            return _csi_fetch(code)
+        except RegimeError as e:
+            last = e
+    raise last or RegimeError(f"中证指数官网 {code} 取数失败")
+
+
+def _csi_fetch(code: str) -> list[tuple[str, float]]:
     try:
         r = sources._http_get(
             CSI_PERF,
@@ -610,10 +625,21 @@ def style_rotation(start: str = "2016-12-05") -> dict:
     单边向上的斜坡，直接看分位会虚高，把"趋势"读成"极值"。
     """
     try:
-        div = _csi_full("000922")
         growth = _long_daily("399006", "sz", "2016-01-01")
     except RegimeError as e:
         return {"error": str(e)}
+    try:
+        div = _csi_full("000922")
+        div_source = "中证指数官网"
+    except RegimeError as e:
+        # 中证官网是单点，它挂了整块"风格轮动"就消失。腾讯有同一只指数
+        # （sh000922），口径同为价格指数，先顶上并如实标注降级 ——
+        # 一块空白比一个带降级说明的数字更没用。
+        try:
+            div = _long_daily("000922", "sh", "2016-01-01")
+            div_source = "腾讯（中证官网不可用）"
+        except RegimeError as e2:
+            return {"error": f"红利指数取数失败：{e}；兜底也失败：{e2}"}
     gmap = dict(growth)
     rows = [(d, v / gmap[d]) for d, v in div if d in gmap and gmap[d] and d >= start]
     if len(rows) < MIN_SAMPLES:
@@ -671,7 +697,9 @@ def style_rotation(start: str = "2016-12-05") -> dict:
         "high_forward": excess(g_idx, gmap, div_map),
         "low_forward": excess(l_idx, div_map, gmap),
         "series": [{"date": d, "value": round(v, 4)} for d, v in rows[-1500:]],
-        "note": "红利用价格指数（000922），成长用创业板指（399006）",
+        "source": div_source,
+        "note": "红利用价格指数（000922），成长用创业板指（399006）"
+                + ("" if div_source == "中证指数官网" else f"；红利取数走了兜底：{div_source}"),
     }
 
 

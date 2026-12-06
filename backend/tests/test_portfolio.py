@@ -171,9 +171,31 @@ def test_curve_and_correlation_present(fake_market):
     assert abs(at("sh600519", "sh510300")) < 0.8
 
 
-def test_empty_portfolio_is_explicit():
+def test_empty_portfolio_returns_full_shape():
+    """空组合必须回**完整骨架**，不能只回一个空壳。
+
+    血证（2026-12-06）：这里原先空分支只给 `{}`，前端按有仓的形状去读
+    `curve.map` / `concentration.alerts` ⇒ TypeError ⇒ 整页被错误边界接住，
+    用户第一次打开「我的组合」看到的就是"这块界面渲染失败了"，
+    而真实原因只是"还没有持仓"。空是正常状态，不是异常状态。
+    """
     r = portfolio.evaluate([])
-    assert r["positions"] == [] and r["warnings"] == ["组合为空"]
+    assert r["positions"] == []
+    assert r["warnings"] and "组合为空" in r["warnings"][0]
+    for key in ("positions", "curve", "attribution", "industry"):
+        assert r[key] == [], key
+    assert r["total_value"] == 0.0 and r["total_cost"] == 0.0
+    # 有仓才有的比率，空组合必须是 None —— 不是 0，0 会被读成"保本"
+    assert r["pnl"] is None and r["pnl_pct"] is None
+    assert r["concentration"]["alerts"] == []
+    assert r["correlation"]["keys"] == []
+    assert r["correlation"]["matrix"] == []
+    assert r["correlation"]["high_pairs"] == []
+    assert r["metrics"]["samples"] == 0
+    assert r["metrics"]["annual_return"] is None
+    # 基准必须显式给 None：少这个键，前端可能把 undefined 当成
+    # "基准为空数组"去画一条 0 线，那比不显示更糟
+    assert "benchmark" in r and r["benchmark"] is None
 
 
 # --------------------------------------------------------------- 基准对比

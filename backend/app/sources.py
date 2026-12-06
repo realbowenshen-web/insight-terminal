@@ -1159,6 +1159,63 @@ _QUOTE_FIELDS = ("f2,f3,f4,f5,f6,f8,f9,f12,f14,f15,f16,f17,f18,"
                  "f20,f21,f23,f10,f62")
 
 
+def fetch_quotes_sina(pairs: list[tuple[str, str]]) -> dict:
+    """新浪批量报价：一次请求拿整张自选列表。
+
+    为什么不是"逐个退回 fetch_quote_sina"：自选池 30 只就要打 30 次，
+    每次 0.3~0.8s，页面会转圈十几秒。新浪的 `list=` 原生支持逗号分隔多只。
+
+    返回结构与 `fetch_quotes` 一致（缺的字段填 None，不补 0）。
+    """
+    if not pairs:
+        return {"rows": [], "missing": []}
+    syms = [f"{m}{c}" for c, m in pairs]
+    # 逗号必须留在 URL 里：requests 会把 params 里的分隔符转成 %2C，
+    # 而新浪只认未转义的 `list=a,b`（实测 %2C 会让它当成一个不存在的代码，
+    # 返回 `var hq_str_sh600519%2Csz000001="";` —— 看着是 200，其实是空）。
+    r = _http_get(
+        "https://hq.sinajs.cn/list=" + ",".join(syms),
+        None,
+        timeout=10,
+        headers={"Referer": "https://finance.sina.com.cn/"},
+    )
+    if r.status_code != 200:
+        raise SourceError("sina", f"HTTP {r.status_code}")
+    text = r.content.decode("gbk", errors="replace")
+    rows = []
+    got: set[str] = set()
+    for line in text.splitlines():
+        m = re.match(r'var hq_str_([a-z]{2})(\d{6})="([^"]*)"', line.strip())
+        if not m:
+            continue
+        market, code, payload = m.group(1), m.group(2), m.group(3)
+        if not payload:
+            continue
+        p = payload.split(",")
+        if len(p) < 10:
+            continue
+
+        def g(i):
+            return _num(p[i]) if len(p) > i else None
+
+        price, prev = g(3), g(2)
+        change = None if price is None or prev is None else round(price - prev, 3)
+        pct = None if change is None or not prev else round(change / prev * 100, 2)
+        rows.append({
+            "code": code, "name": _clean_name(p[0]),
+            "price": price, "change_pct": pct, "change": change,
+            "volume": g(8), "amount": g(9),
+            "turnover": None, "pe": None, "high": g(4), "low": g(5),
+            "open": g(1), "prev_close": prev,
+            "market_cap": None, "float_cap": None, "pb": None,
+            "volume_ratio": None, "main_inflow": None,
+            "market": market,
+        })
+        got.add(code)
+    missing = [c for c, _ in pairs if c not in got]
+    return {"rows": rows, "missing": missing}
+
+
 def fetch_quotes(codes: list[str]) -> dict:
     """批量报价。codes 为 6 位代码（自动推断市场）。
 
@@ -1167,6 +1224,7 @@ def fetch_quotes(codes: list[str]) -> dict:
     """
     secids: list[str] = []
     requested: list[str] = []
+    pairs: list[tuple[str, str]] = []
     for raw in codes:
         try:
             code, market = parse_symbol(raw)
@@ -1174,14 +1232,28 @@ def fetch_quotes(codes: list[str]) -> dict:
             continue
         secids.append(to_secid(code, market))
         requested.append(code)
+        pairs.append((code, market))
     if not secids:
         return {"rows": [], "missing": list(codes)}
 
-    data = _get_json(
-        "https://push2.eastmoney.com/api/qt/ulist.np/get",
-        {"fltt": 2, "invt": 2, "fields": _QUOTE_FIELDS, "secids": ",".join(secids)},
-        "eastmoney",
-    )
+    try:
+        data = _get_json(
+            "https://push2.eastmoney.com/api/qt/ulist.np/get",
+            {"fltt": 2, "invt": 2, "fields": _QUOTE_FIELDS, "secids": ",".join(secids)},
+            "eastmoney",
+        )
+    except SourceError as e1:
+        # 列表批量端点整段被拒时（2026-12-06 实测 RemoteDisconnected），
+        # 不能让整张自选表只剩一列横杠：换新浪批量取一次，缺的字段如实留空。
+        try:
+            out = fetch_quotes_sina(pairs)
+        except SourceError as e2:
+            raise SourceError("all", f"{e1}；{e2}") from None
+        out["rows"] = [dict(r, source="sina") for r in out["rows"]]
+        out["source"] = "sina"
+        out["note"] = (f"东财批量报价不可用（{e1}），已切新浪；"
+                       "量比/换手/市盈率/市净率/主力净流入该源不提供")
+        return out
     diff = (data.get("data") or {}).get("diff") or []
     if isinstance(diff, dict):
         diff = list(diff.values())

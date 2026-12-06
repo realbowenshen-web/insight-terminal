@@ -290,6 +290,34 @@ def metrics_from_nav(points: list[dict]) -> dict:
     }
 
 
+_SIZE_RE = re.compile(r"([\d.]+)\s*(亿|万)")
+_COUNT_RE = re.compile(r"(\d+)\s*只")
+
+
+def _manager_size(raw: object) -> tuple[float | None, int | None, str | None]:
+    """把 `"399.10亿(23只基金)"` 拆成 (399.10, 23, 原文)。
+
+    源里规模是**带单位、带只数**的一句话，不是数字。直接透传给前端
+    会让"数值格式化"拿到字符串 → 运行时抛错 → 整个页面白掉（实测）。
+    解析不出来就回 null，不猜 0：规模的单位是"亿"，猜错量级比不显示更糟。
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None, None, None
+    text = raw.strip()
+    m = _SIZE_RE.search(text)
+    size = None
+    if m:
+        try:
+            size = float(m.group(1))
+            if m.group(2) == "万":
+                size /= 10000.0
+        except ValueError:
+            size = None
+    c = _COUNT_RE.search(text)
+    count = int(c.group(1)) if c else None
+    return size, count, text
+
+
 def otc_detail(code: str) -> dict:
     """场外基金详情。一次 pingzhongdata 拿全，避免多次往返。"""
     cached = _cache_get(f"of{code}")
@@ -315,9 +343,13 @@ def otc_detail(code: str) -> dict:
         power = m.get("power") or {}
         profit = m.get("profit") or {}
         series = (profit.get("series") or [{}])[0].get("data") or []
+        size, count, size_text = _manager_size(m.get("fundSize"))
         managers.append({
             "name": m.get("name"), "star": m.get("star"),
-            "work_time": m.get("workTime"), "fund_size": m.get("fundSize"),
+            "work_time": m.get("workTime"),
+            "fund_size": size,          # 亿元；解析不出就是 null，不补 0
+            "fund_count": count,        # 在管只数
+            "fund_size_text": size_text,  # 源原文，界面兜底用
             "score": _f(power.get("avr")),
             "score_items": [{"name": c, "score": s}
                             for c, s in zip(power.get("categories") or [],

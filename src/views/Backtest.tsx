@@ -42,6 +42,28 @@ function Metric({
   );
 }
 
+/** 「把本金调到够一手」按钮。
+ *
+ * 只在本金**确实是被一手挡住**时出现：`cost` 为 0 说明这轮根本没观察到成交价，
+ * 那时候给按钮等于给一个瞎猜的数字。点一下就把本金填好并立即重跑 ——
+ * 让用户自己去数字符串、改输入框、再点运行，是把一件三步的事拆给他做。
+ *
+ * 数字用 `cash`（够买一手的本金）而不是 `cost`（一手多少钱）：按权重下单的
+ * 策略，权重 0.3 时要三倍本金才买得起同一手，按 cost 调完仍然零成交。
+ */
+function RaiseCash({ lot, busy, onRaise }: {
+  lot?: { cost: number; cash: number } | null; busy: boolean;
+  onRaise: (cash: number) => void;
+}) {
+  if (!lot || !(lot.cost > 0)) return null;
+  const target = Math.ceil(lot.cash > 0 ? lot.cash : lot.cost * 1.001);
+  return (
+    <button className="link-btn" disabled={busy} onClick={() => onRaise(target)}>
+      把本金调到 {money(target)} 重跑
+    </button>
+  );
+}
+
 export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: string) => void }) {
   const [meta, setMeta] = useState<StrategyMeta[]>([]);
   const [sym, setSym] = useState(symbol);
@@ -99,7 +121,9 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
     setParams(m ? { ...m.params } : {});
   };
 
-  const run = async () => {
+  /** 重跑。`cashOverride` 是给"把本金调到够一手"按钮用的：
+   *  setCash 是异步的，紧接着调 run() 读到的还是旧值 —— 按钮会点了没反应。 */
+  const run = async (cashOverride?: number) => {
     setBusy(true);
     setErr(null);
     try {
@@ -107,7 +131,7 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
         symbol: sym.trim(),
         strategy: key,
         params,
-        initial_cash: Number(cash) || 100000,
+        initial_cash: cashOverride ?? (Number(cash) || 100000),
         train_ratio: Number(trainRatio) || 0.7,
         stop_loss_pct: stopLoss.trim() ? Number(stopLoss) : null,
         take_profit_pct: takeProfit.trim() ? Number(takeProfit) : null,
@@ -125,14 +149,14 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
     }
   };
 
-  const runBatch = async () => {
+  const runBatch = async (cashOverride?: number) => {
     setBusy(true);
     setBatchErr(null);
     try {
       const body = {
         symbol: sym.trim(),
         strategies: picked,
-        initial_cash: Number(cash) || 100000,
+        initial_cash: cashOverride ?? (Number(cash) || 100000),
         train_ratio: Number(trainRatio) || 0.7,
         stop_loss_pct: stopLoss.trim() ? Number(stopLoss) : null,
         take_profit_pct: takeProfit.trim() ? Number(takeProfit) : null,
@@ -154,6 +178,20 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
   const degraded = st && oos && st.total_return !== null && oos.total_return !== null
     && oos.total_return < st.total_return * 0.5;
 
+  /** 按钮回调：先把输入框改成目标本金（用户看得见改了什么），再按这个值重跑。 */
+  const raiseTo = (cost: number) => {
+    setCash(String(cost));
+    void (mode === "single" ? run(cost) : runBatch(cost));
+  };
+
+  // 只在"一笔都没成交"时才提示加本金。已经成交过还弹"把本金调到 X"是误导：
+  // 那些被挡的信号是卖出后价格上行、现金接不上一手，加钱等于换一道题重做。
+  const batchBlocked = (batch?.strategies ?? []).filter(
+    (r) => (r.lot?.blocked ?? 0) > 0 && (r.stats?.trade_count ?? 0) === 0);
+  const batchLot = batchBlocked
+    .map((r) => r.lot!)
+    .sort((a, b) => (b.cash || b.cost) - (a.cash || a.cost))[0];
+
   return (
     <div className="stack">
       <Panel title="回测设置" extra={
@@ -170,7 +208,11 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
           {mode === "single" ? (
             <label>策略
               <select value={key} onChange={(e) => choose(e.target.value)}>
-                {meta.map((m) => <option key={m.key} value={m.key}>{m.name}</option>)}
+                {meta.map((m) => (
+                  <option key={m.key} value={m.key}>
+                    {m.name}{m.origin ? `（${m.origin}）` : ""}
+                  </option>
+                ))}
               </select>
             </label>
           ) : null}
@@ -231,7 +273,7 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
 
         <div className="form-actions">
           <button className="btn"
-            onClick={mode === "batch" ? runBatch : run}
+            onClick={() => void (mode === "batch" ? runBatch() : run())}
             disabled={busy || !sym.trim() || (mode === "batch" && !picked.length)}>
             {busy ? "回测中…" : mode === "batch" ? `跑 ${picked.length} 个策略` : "运行回测"}
           </button>
@@ -329,7 +371,7 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
             />
           </Panel>
 
-          {batch.strategies.some((r) => r.warnings.length) ? (
+          {batch.strategies.some((r) => r.warnings.length) || batchLot ? (
             <div className="warn-bar">
               {batch.strategies
                 .filter((r) => r.warnings.length)
@@ -338,6 +380,7 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
                     · {r.strategy_name}：{r.warnings.join("；")}
                   </div>
                 ))}
+              <RaiseCash lot={batchLot} busy={busy} onRaise={raiseTo} />
             </div>
           ) : null}
         </>
@@ -353,9 +396,11 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
             <span className="muted">run #{res.run_id}</span>
           </div>
 
-          {res.warnings.length ? (
+          {res.warnings.length || (res.lot?.blocked ?? 0) > 0 ? (
             <div className="warn-bar">
               {res.warnings.map((w) => <div key={w}>· {w}</div>)}
+              <RaiseCash lot={res.lot?.blocked && res.trades.length === 0 ? res.lot : null}
+                busy={busy} onRaise={raiseTo} />
             </div>
           ) : null}
 
@@ -424,7 +469,12 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
                 没有任何成交。常见原因有两个：
                 ① 初始资金买不起一手（一手 = 100 股，1500 元的股票一手要 15 万）；
                 ② 该策略在这段区间确实没给信号（趋势策略在震荡市就是这样）。
-                第一种情况下，上方警告会给出这只票一手的具体金额。
+                {res.lot?.blocked ? (
+                  <div className="mt8">
+                    这一轮有 {res.lot.blocked} 次信号是①挡下的，不是策略没信号。
+                    <RaiseCash lot={res.lot} busy={busy} onRaise={raiseTo} />
+                  </div>
+                ) : null}
               </Empty>
             ) : (
               <div className="scroll-y">

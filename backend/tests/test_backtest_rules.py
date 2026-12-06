@@ -157,6 +157,65 @@ def test_lot_blocked_is_reported_not_silent():
     assert any("150,0" in w for w in res.warnings), res.warnings
 
 
+def test_lot_cash_needed_actually_unblocks_a_trade():
+    """提示里那个本金数字必须**真的能成交**。
+
+    只报"一手 15 万"是个假答案：策略按 0.3 权重下单时，把本金调到 15 万
+    仍然买不起一手，用户照着改完还是零成交 —— 比不提示更让人怀疑软件坏了。
+    """
+    bars = make_bars(80, price=1500.0)
+
+    def third(bars, i, ctx):  # noqa: ANN001
+        return 0.3 if i >= 5 else 0.0
+
+    res = Backtester("600519", bars, third).run()
+    assert res.trades == [] and res.lot_blocked > 0
+    assert res.lot_cash_needed > res.min_lot_cost, "按权重下单所需本金必须高于一手成本"
+
+    again = Backtester("600519", bars, third,
+                       BacktestConfig(initial_cash=res.lot_cash_needed)).run()
+    assert again.trades, "按提示的本金重跑必须真的买得起一手"
+    assert again.lot_blocked == 0
+
+
+def test_lot_warning_does_not_promise_capital_after_trades():
+    """已经成交过还说"把本金调到 X" = 让用户换一道题重做。
+
+    血证：600519 用 10 万跑是 0 成交，界面建议 12.54 万；照改后成交 4 笔，
+    却又冒出"119 次被挡，建议 13.08 万"。每次点完都还有下一次，用户只会
+    以为软件在耍他 —— 而那些被挡的是卖出后价格上行、现金接不上一手。
+    """
+    from app.backtest import _lot_warning
+
+    no_trade = _lot_warning(180, 125262.6, 125400.0, 100000.0, bought=False)
+    assert "把初始资金调到" in no_trade and "180" in no_trade
+
+    traded = _lot_warning(119, 130566.0, 130800.0, 125400.0, bought=True)
+    assert "把初始资金调到" not in traded, traded
+    assert "现金不足一手" in traded and "119" in traded
+
+
+def test_lot_cash_needed_unblocks_every_signal_not_just_the_cheapest():
+    """提示的金额要一次到位，不能"点一次还差一点"。
+
+    血证：600519 真实回测里，10 万本金被挡，界面给 12.54 万；照着重跑后
+    仍有 119 次被挡（价格上行后一手变成 13.06 万）—— 用户被拖进反复加钱的
+    无底洞，每次都以为"再点一下就好"。
+    """
+    bars = make_bars(80, price=1500.0, step=20.0)   # 价格一路上行，一手越来越贵
+
+    def half(bars, i, ctx):  # noqa: ANN001
+        return 1.0 if i >= 5 else 0.0
+
+    res = Backtester("600519", bars, half).run()
+    assert res.lot_blocked > 0 and res.trades == []
+
+    again = Backtester("600519", bars, half,
+                       BacktestConfig(initial_cash=res.lot_cash_needed)).run()
+    assert again.lot_blocked == 0, (
+        f"按提示本金 {res.lot_cash_needed:.0f} 重跑仍有 {again.lot_blocked} 次被挡")
+
+
 # ---------------- 6. 样本外分片 ----------------
 
 def test_oos_slice_present_and_bounded():

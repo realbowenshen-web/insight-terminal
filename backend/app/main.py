@@ -35,6 +35,7 @@ from .sources import (FS_ALL_A, KIND_ETF, KIND_FUND_OTC, KIND_INDEX,
                       KIND_LOF, KIND_STOCK, SourceError,
                       fetch_kline_daily, fqt_of, parse_symbol)
 from .strategies import STRATEGIES, build, last_signals
+from .strategies import events as strategy_events_fn
 
 #: 标的类别 → 界面标签。**只此一份**：先前 4 个端点各抄了一个字典，
 #: 加"指数"时漏了两处，搜索结果里直接显示成 `stock` 这种机器话。
@@ -46,7 +47,7 @@ def _type_label(kind: str | None) -> str:
     return _TYPE_LABEL.get(kind or "", kind or "未知")
 
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 BJ = timezone(timedelta(hours=8))
 
 app = FastAPI(title="InsightTerminal", version=VERSION)
@@ -482,6 +483,29 @@ def get_kline_daily(
     }
 
 
+def _bars_from_rows(rows) -> list[Bar]:
+    """库里/源里的行 -> Bar 序列。
+
+    开盘/最高/最低缺失时拿**收盘价**顶替，绝不用 0：
+    一根 high=0 的 K 线会让 HHV(H,N) 变成 0，RSV 分母连同分子一起塌成 0，
+    KD/动能全线失真，而且不会报错 —— 用户只会觉得"策略怎么一直不出信号"。
+    收盘价是同一根 K 线里唯一确定已知的价格，用它顶多损失一天振幅，
+    用 0 会把整段历史都污染掉。
+    """
+    out: list[Bar] = []
+    for r in rows:
+        close = r[2]
+        if close is None:
+            continue
+        out.append(Bar(
+            date=r[0], open=r[1] if r[1] is not None else close, close=close,
+            high=r[3] if r[3] is not None else close,
+            low=r[4] if r[4] is not None else close,
+            volume=r[5],
+        ))
+    return out
+
+
 @app.get("/api/stock/{symbol}")
 def get_stock(symbol: str, limit: int = Query(250, ge=30, le=1000),
               refresh: bool = False):
@@ -507,11 +531,7 @@ def get_stock(symbol: str, limit: int = Query(250, ge=30, le=1000),
     if not rows:
         raise HTTPException(502, "库里没有该标的日K，且数据源未返回任何行")
 
-    bars = [
-        Bar(date=r[0], open=r[1] or 0.0, close=r[2] or 0.0, high=r[3] or 0.0,
-            low=r[4] or 0.0, volume=r[5])
-        for r in rows if r[2] is not None
-    ]
+    bars = _bars_from_rows(rows)
     if len(bars) < 60:
         raise HTTPException(
             502, f"历史数据不足：有效 {len(bars)} 根，至少 60 根才能给出指标与信号"
@@ -589,9 +609,38 @@ def strategies():
     """策略库元信息（名称/说明/默认参数），供前端动态渲染参数表单。"""
     return {"rows": [
         {"key": k, "name": v["name"], "desc": v["desc"],
-         "params": v.get("params") or {}}
+         "params": v.get("params") or {},
+         # 出自哪套体系：内置的原公式与桌面端通用策略要能分得清
+         "origin": v.get("origin")}
         for k, v in STRATEGIES.items()
     ]}
+
+
+@app.get("/api/strategy/events")
+def strategy_events(symbol: str, strategy: str, lookahead: int = 5,
+                    limit: int = 20):
+    """某个标的在某个策略下的历史触发点（含触发后 N 根的表现）。
+
+    前端"策略信号"面板靠它给出"上次买点在哪天、之后涨没涨"，
+    而不是只丢一个"当前空仓"给用户自己猜。
+    """
+    if strategy not in STRATEGIES:
+        raise HTTPException(400, f"未知策略: {strategy}")
+    if not 1 <= lookahead <= 60:
+        raise HTTPException(400, "lookahead 必须在 1~60 之间")
+    if not 1 <= limit <= 100:
+        raise HTTPException(400, "limit 必须在 1~100 之间")
+    code, market = _sym(symbol)
+    try:
+        s = _kline_series(code, market, False, want=800)
+    except SourceError as e:
+        raise HTTPException(502, f"日K取不到：{e}") from None
+    bars = _bars_from_rows(s.get("rows") or [])
+    if len(bars) < 60:
+        raise HTTPException(
+            502, f"历史数据不足：有效 {len(bars)} 根，至少 60 根才能回溯信号")
+    return {"symbol": code, "market": market, "bars": len(bars),
+            **strategy_events_fn(bars, strategy, None, limit, lookahead)}
 
 
 class ScanReq(BaseModel):
@@ -701,11 +750,7 @@ def _bt_cfg(req: Any) -> tuple[BacktestConfig, CostModel]:
 
 def _bt_bars(s: dict, bars: int) -> list[Bar]:
     """把日K行集转成回测 bar；收盘为空的根直接剔除（不许补 0 冒充真实价格）。"""
-    out = [
-        Bar(date=r[0], open=r[1] or 0.0, close=r[2] or 0.0, high=r[3] or 0.0,
-            low=r[4] or 0.0, volume=r[5])
-        for r in s["rows"] if r[2] is not None
-    ][-bars:]
+    out = _bars_from_rows(s["rows"])[-bars:]
     if len(out) < 60:
         raise HTTPException(400, f"数据不足：{len(out)} 根，至少 60 根")
     return out
@@ -757,6 +802,10 @@ def backtest(req: BacktestReq):
         "equity_curve": result.equity_curve,
         "trades": [t.__dict__ for t in result.trades],
         "warnings": result.warnings,
+        # 一手成本单独给结构化字段：前端据此给"按一手重跑"的按钮，
+        # 而不是从告警文案里正则抠数字。
+        "lot": {"blocked": result.lot_blocked, "cost": result.min_lot_cost,
+                "cash": result.lot_cash_needed},
         "config": {
             "initial_cash": req.initial_cash, "train_ratio": req.train_ratio,
             "stop_loss_pct": req.stop_loss_pct,
@@ -835,6 +884,8 @@ def backtest_batch(req: BacktestBatchReq):
             "strategy": key, "strategy_name": STRATEGIES[key]["name"],
             "params": base, "stats": stats, "oos_stats": result.oos_stats,
             "warnings": result.warnings,
+            "lot": {"blocked": result.lot_blocked, "cost": result.min_lot_cost,
+                "cash": result.lot_cash_needed},
             # 曲线只留日期与权益：归一化交给前端（起点=1），避免后端算两套口径
             "equity": [{"date": p["date"], "equity": p["equity"]}
                        for p in result.equity_curve],
@@ -940,12 +991,16 @@ def watchlist_get():
     exch = [(r[0], r[1]) for r in recs if (r[1] or "sh") in ("sh", "sz", "bj")]
     quotes: dict[str, dict] = {}
     quote_error = None
+    quote_note = None
     missing: list[str] = []
     if exch:
         try:
             q = sources.fetch_quotes([f"{m}{c}" for c, m in exch])
             quotes = {r["code"]: r for r in q["rows"]}
             missing = q["missing"]
+            # 走了兜底源就必须说出来：量比/换手/PE 那几列这时是空的，
+            # 不解释的话用户会以为是股票本身没有这些数据。
+            quote_note = q.get("note")
         except SourceError as e:
             quote_error = str(e)
 
@@ -984,8 +1039,8 @@ def watchlist_get():
             "main_inflow": q.get("main_inflow"),
             "price_label": "最新价", "quoted": bool(q),
         })
-    return {"rows": rows, "quote_error": quote_error, "missing": missing,
-            "as_of": _now_bj()}
+    return {"rows": rows, "quote_error": quote_error, "quote_note": quote_note,
+            "missing": missing, "as_of": _now_bj()}
 
 
 @app.post("/api/watchlist")
@@ -1329,9 +1384,11 @@ class TradeIn(BaseModel):
     market: str = ""
     kind: str = ""
     name: str | None = None
-    side: str = Field(..., description="buy / sell")
-    price: float = Field(..., gt=0)
-    shares: float = Field(..., gt=0)
+    side: str = Field(..., description="buy / sell / dividend / split")
+    # 送转记录没有价格（存 0），所以这里必须是 ge 而不是 gt：
+    # 真正的"价格必须大于 0"在 journal.normalize_trade 里按方向分别校验。
+    price: float = Field(0, ge=0)
+    shares: float = Field(..., gt=0, description="成交数量 / 参与分红份额 / 新增份额")
     fee: float = Field(0, ge=0)
     strategy: str | None = None
     note: str | None = None
@@ -1367,6 +1424,21 @@ def journal_add(req: TradeIn):
     except journal.JournalError as e:
         raise HTTPException(400, str(e)) from None
     return {"ok": True, "trade": t}
+
+
+@app.post("/api/journal/import")
+def journal_import(req: dict):
+    """导入对账单（CSV）。逐行校验、逐行入库，坏行只跳过自己不连累别人。"""
+    book = str(req.get("book") or "real").strip().lower()
+    text = str(req.get("text") or "")
+    if book not in journal.BOOKS:
+        raise HTTPException(400, f"账本只能是 {'/'.join(journal.BOOKS)}")
+    if not text.strip():
+        raise HTTPException(400, "内容为空：请粘贴对账单 CSV 或选择文件")
+    try:
+        return journal.import_statement(text, book)
+    except journal.JournalError as e:
+        raise HTTPException(400, str(e)) from None
 
 
 @app.delete("/api/journal/trades/{trade_id}")

@@ -78,7 +78,7 @@ export function DiagnosticsView({
         {checks && checks.length === 0 ? <Empty>没有可执行的检查项。</Empty> : null}
       </Panel>
 
-      <Panel title="口径与边界（写死在这里，免得以后又忘）">
+      <Panel title="口径与边界">
         <ul className="notes">
           <li><b>缺数据就是缺</b>：取不到一律显示「—」，绝不补 0。</li>
           <li><b>同屏同源</b>：总览页的涨跌家数与涨跌幅榜来自同一份全市场快照，不各拉一次。</li>

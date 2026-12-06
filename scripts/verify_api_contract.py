@@ -101,6 +101,36 @@ def check(label: str, obj: dict, keys: list[str], err_key: str | None = None) ->
         OKS.append(label)
 
 
+def num_check(label: str, obj: dict, paths: list[str]) -> None:
+    """断言这些路径的值是**数字或 null**，不是字符串。
+
+    为什么需要：接口声明 `fund_size: number` 而源里回 `"399.10亿(23只基金)"`
+    时，tsc 一句话不说，运行时 `toFixed` 抛错，整个 React 树被卸载——用户
+    看到的是**白屏**，控制台之外没有任何提示。字段"存在"不等于字段"类型对"，
+    所以契约脚本必须连类型一起验。
+    """
+    bad = []
+    for k in paths:
+        cur = obj
+        found = True
+        for part in k.split("."):
+            ok, cur = _descend(cur, part)
+            if not ok:
+                found = False
+                break
+        if not found:
+            bad.append(f"{k}(缺失)")
+        elif isinstance(cur, bool):
+            # bool 是 int 的子类，必须先判掉，否则 True 会被当成数字放行
+            bad.append(f"{k}=bool")
+        elif cur is not None and not isinstance(cur, (int, float)):
+            bad.append(f"{k}={type(cur).__name__}:{str(cur)[:24]}")
+    if bad:
+        FAILS.append(f"{label} 类型不符（前端会崩）: {', '.join(bad)}")
+    else:
+        OKS.append(f"{label}（数值类型）")
+
+
 def rows_check(label: str, obj: dict, row_keys: list[str],
                rows_key: str = "rows", err_key: str = "error") -> None:
     rows = obj.get(rows_key)
@@ -161,6 +191,14 @@ def main() -> int:
                             "buy_sell.shares.0"])
     check("基金.分红", fd, ["dividends.0.date", "dividends.0.kind",
                             "dividends.0.per_share"])
+    # 界面会把这几项直接塞进数值格式化：类型一错就是整页白屏
+    num_check("基金.经理规模", fd, ["managers.0.fund_size", "managers.0.fund_count",
+                                    "managers.0.score", "managers.0.star"])
+    num_check("基金.收益指标", fd, ["nav.latest", "metrics.annual_return",
+                                   "metrics.max_drawdown", "metrics.sharpe",
+                                   "metrics.calmar", "metrics.win_rate"])
+    num_check("基金.申赎费率", fd, ["buy_sell.purchase.0", "buy_sell.shares.0",
+                                   "fees.min_purchase"])
 
     rk = get("/api/funds/rank?fund_type=all&size=5")
     rows_check("基金排行", rk, ["code", "name", "nav", "fee_current", "score",
@@ -292,7 +330,19 @@ def main() -> int:
     check("回测.单策略", bt, ["stats.total_return", "stats.max_drawdown",
                               "oos_stats.total_return", "benchmark.buy_hold_return",
                               "equity_curve.0.equity", "trades", "run_id",
-                              "split_date", "warnings"])
+                              "split_date", "warnings", "lot.blocked", "lot.cost",
+                              "lot.cash"])
+    num_check("回测.单策略", bt, ["lot.blocked", "lot.cost", "lot.cash"])
+    # 本金不够一手时，界面要拿 lot.cash 一键把本金调到够用。这个数必须
+    # **大到真能成交**：只报"一手 15 万"在按 0.3 权重下单时是个假答案。
+    tiny = post("/api/backtest", {"symbol": "600519", "strategy": "ma_cross",
+                                  "bars": 300, "initial_cash": 50000})
+    lot = tiny.get("lot") or {}
+    if not (lot.get("blocked") or 0) > 0:
+        FAILS.append("回测.一手：5 万本金买不起 600519 一手，lot.blocked 却是 0")
+    elif not (lot.get("cash") or 0) >= (lot.get("cost") or 0):
+        FAILS.append(f"回测.一手：所需本金 {lot.get('cash')} 低于一手成本 "
+                     f"{lot.get('cost')}，按它重跑照样买不起")
     bb = post("/api/backtest/batch", {
         "symbol": "600519", "bars": 300, "initial_cash": 300000,
         "strategies": ["ma_cross", "macd_cross", "rsi_reversal"]})
@@ -300,7 +350,8 @@ def main() -> int:
                             "strategies.0.params", "strategies.0.stats.total_return",
                             "strategies.0.stats.excess_return",
                             "strategies.0.stats.max_drawdown",
-                            "strategies.0.equity.0.equity",
+                            "strategies.0.equity.0.equity", "strategies.0.lot.cost",
+                            "strategies.0.lot.cash",
                             "benchmark.buy_hold_return", "range.start",
                             "split_date", "bars"])
     if len(bb.get("strategies") or []) != 3:
@@ -317,9 +368,23 @@ def main() -> int:
     # 真写进去的记录万一中途崩了会留在用户账本里。
     jr = get("/api/journal?book=paper")
     check("账本", jr, ["book", "trades", "positions", "closed", "problems",
-                       "summary.realized", "summary.win_rate",
+                       "summary.realized", "summary.realized_trade",
+                       "summary.dividend_income", "summary.dividends",
+                       "summary.splits", "summary.win_rate",
                        "summary.profit_factor", "by_strategy", "curve",
                        "gaps", "failures", "note", "as_of"])
+    # 分红/送转必须真的能进账本：只验 GET 的话，接口 404 或 400 都看不出来。
+    # 用"没有持仓时记分红"这条路径：它一定是 400，且报错必须说清原因。
+    # 标的固定用 999999（不存在的票）——用 600519 会被开发机账本里已有的
+    # 持仓影响，那条检查就时红时绿，等于没有。
+    why = rejected("/api/journal/trades", {
+        "book": "paper", "trade_date": "2026-01-06", "code": "999999",
+        "side": "dividend", "price": 0.5, "shares": 100})
+    if not why:
+        FAILS.append("账本：空持仓竟然接受了一笔分红（分红必须有持仓才成立）")
+    imp = rejected("/api/journal/import", {"book": "paper", "text": ""})
+    if not imp:
+        FAILS.append("账本.导入：空内容竟然被接受（应报内容为空）")
     jt = get("/api/journal/trades?book=paper")
     check("账本.流水", jt, ["book", "trades", "count"])
     why = rejected("/api/journal/trades", {

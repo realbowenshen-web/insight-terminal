@@ -37,7 +37,10 @@ from . import sources
 from .db import connect
 
 BOOKS = ("real", "paper")
-SIDES = ("buy", "sell")
+#: buy/sell 是成交；dividend（现金分红）/ split（送转股）是**持仓事件**，
+#: 没有成交价也没有对手方，但会改变现金收入或份额。混进来才能把长期
+#: 持有的真实收益算对：只记买卖的账本，会把分红收益整块丢掉。
+SIDES = ("buy", "sell", "dividend", "split")
 _EPS = 1e-6
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MAX_ROWS = 2000
@@ -82,13 +85,20 @@ def _norm_num(v: Any, label: str, *, positive: bool) -> float:
 
 
 def normalize_trade(payload: dict) -> dict:
-    """把一条前端提交的成交记录规范成入库形状（不做超卖校验）。"""
+    """把一条前端提交的成交记录规范成入库形状（不做超卖校验）。
+
+    `dividend` / `split` 的字段含义与买卖不同，必须分开校验：
+      - 分红：`price` = **每股派息（税前）**，`shares` = 参与分红的份额，
+        `fee` = 红利税（没有就填 0）。现金收入 = price × shares − fee。
+      - 送转：`shares` = **新增份额**（10 送 5 就填 5 的整倍数对应的股数），
+        `price` 无意义、强制存 0。份额增加而成本总额不变，每股成本自然摊薄。
+    """
     book = str(payload.get("book") or "real").strip().lower()
     if book not in BOOKS:
         raise JournalError(f"账本只能是 {'/'.join(BOOKS)}，收到 {book!r}")
     side = str(payload.get("side") or "").strip().lower()
     if side not in SIDES:
-        raise JournalError(f"方向只能是 buy / sell，收到 {side!r}")
+        raise JournalError(f"方向只能是 {'/'.join(SIDES)}，收到 {side!r}")
     try:
         inst = sources.parse_instrument(str(payload.get("code") or ""))
     except ValueError as e:
@@ -98,13 +108,20 @@ def normalize_trade(payload: dict) -> dict:
     strategy = str(payload.get("strategy") or "").strip() or None
     note = str(payload.get("note") or "").strip() or None
     name = str(payload.get("name") or "").strip() or None
+    if side == "split":
+        price, shares_label = 0.0, "新增份额"
+    else:
+        price = _norm_num(payload.get("price"),
+                          "每股派息" if side == "dividend" else "成交价",
+                          positive=True)
+        shares_label = "参与分红份额" if side == "dividend" else "数量"
     return {
         "book": book,
         "trade_date": _norm_date(payload.get("trade_date")),
         "code": inst.code, "market": inst.market, "kind": kind, "name": name,
         "side": side,
-        "price": _norm_num(payload.get("price"), "成交价", positive=True),
-        "shares": _norm_num(payload.get("shares"), "数量", positive=True),
+        "price": price,
+        "shares": _norm_num(payload.get("shares"), shares_label, positive=True),
         "fee": _norm_num(payload.get("fee") or 0, "费用", positive=False),
         "strategy": strategy, "note": note,
     }
@@ -172,9 +189,155 @@ def add_trade(payload: dict) -> dict:
 def _first_name(code: str, market: str, kind: str) -> str | None:
     return portfolio.first_name(code, market, kind)
 
-
 def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ---------------------------------------------------------------- 对账单导入
+
+#: 表头别名。券商导出的列名五花八门（"成交日期"/"发生日期"/"日期"），
+#: 只认一种写法等于逼用户先去改文件，所以这里把常见写法都收进来。
+_HEADER_ALIASES = {
+    "trade_date": ("日期", "成交日期", "发生日期", "交易日期", "date", "trade_date"),
+    "code": ("代码", "证券代码", "基金代码", "股票代码", "code", "symbol"),
+    "side": ("方向", "买卖标志", "买卖方向", "业务名称", "摘要", "side"),
+    "price": ("价格", "成交价", "成交价格", "成交净值", "净值", "price"),
+    "shares": ("数量", "成交数量", "成交股数", "份额", "股数", "shares", "qty"),
+    "fee": ("费用", "佣金", "手续费", "税费", "fee"),
+    "strategy": ("策略", "策略标签", "strategy"),
+    "note": ("备注", "note", "memo"),
+}
+
+_SIDE_WORDS = {
+    "buy": ("买入", "证券买入", "基金申购", "申购", "买", "b"),
+    "sell": ("卖出", "证券卖出", "基金赎回", "赎回", "卖", "s"),
+    "dividend": ("分红", "红利", "股息", "红利入账", "股息入账", "现金分红"),
+    "split": ("送转", "送股", "转增", "红股", "送转股", "拆股"),
+}
+
+#: 单次导入上限。逐行入库是 O(n²)（每行都要重放全账本校验超卖），
+#: 2000 行会让一次导入卡到十几秒，不如让用户分批，换来每行的确定性。
+IMPORT_MAX_ROWS = 500
+
+
+def _map_header(cells: list[str]) -> dict[str, int] | None:
+    """表头 -> 列号。认不出来就返回 None（按固定模板顺序解析）。"""
+    norm = [c.strip().lower().lstrip("\ufeff") for c in cells]
+    out: dict[str, int] = {}
+    for field, names in _HEADER_ALIASES.items():
+        for i, c in enumerate(norm):
+            if c in names:
+                out[field] = i
+                break
+    # 日期 + 代码 + 数量是硬性三件套，缺一个就不算表头
+    return out if {"trade_date", "code", "shares"} <= out.keys() else None
+
+
+def _map_side(raw: str) -> str:
+    """把对账单里的方向词映射成内部 side。
+
+    同时命中两类（如摘要写"申购赎回"）时**报错而不是猜**：猜错方向会把
+    一笔卖出当买入入账，份额翻倍、成本翻倍，而账面上看不出任何异常。
+    """
+    txt = (raw or "").strip().lower()
+    hits = [side for side, words in _SIDE_WORDS.items()
+            if any(w in txt for w in words)]
+    if len(hits) > 1:
+        raise JournalError(f"方向「{raw}」同时像 {'/'.join(hits)}，请拆成明确的一行")
+    if not hits:
+        raise JournalError(f"认不出方向「{raw}」（可填 买入/卖出/分红/送转）")
+    return hits[0]
+
+
+def _parse_statement(text: str) -> tuple[list[dict], list[dict]]:
+    """把 CSV 文本解析成待入库的记录。返回 (行, 错误)。
+
+    **错误行不会中断整张对账单**：券商导出的表里常混着"利息归本""基金转换"
+    这类与持仓无关的行，因为它们整份导入失败，用户只能手工一顿删。
+    """
+    import csv
+    import io
+
+    body = text.lstrip("\ufeff")
+    sample = body[:4096]
+    delim = ","
+    for cand in (",", "\t", ";"):
+        if sample.count(cand) > sample.count(delim):
+            delim = cand
+    reader = csv.reader(io.StringIO(body), delimiter=delim)
+    rows: list[dict] = []
+    bad: list[dict] = []
+    cols: dict[str, int] | None = None
+    for lineno, cells in enumerate(reader, 1):
+        if not any(c.strip() for c in cells):
+            continue
+        if cols is None:
+            cols = _map_header(cells)
+            if cols is not None:
+                continue
+            # 没有表头：按模板顺序 日期,代码,方向,价格,数量,费用,策略,备注
+            cols = {"trade_date": 0, "code": 1, "side": 2, "price": 3,
+                    "shares": 4, "fee": 5, "strategy": 6, "note": 7}
+        def cell(field: str) -> str:
+            i = cols.get(field)
+            return cells[i].strip() if i is not None and i < len(cells) else ""
+        try:
+            side = _map_side(cell("side"))
+            payload = {
+                "trade_date": cell("trade_date").replace("/", "-"),
+                "code": cell("code"),
+                "side": side,
+                "price": cell("price") or ("0" if side == "split" else ""),
+                "shares": cell("shares"),
+                "fee": cell("fee") or 0,
+                "strategy": cell("strategy") or None,
+                "note": cell("note") or None,
+            }
+            rows.append(normalize_trade(payload))
+        except JournalError as e:
+            bad.append({"line": lineno, "reason": str(e), "raw": delim.join(cells)})
+    if not rows and not bad:
+        raise JournalError("没有解析出任何记录：请确认这是一份带表头的 CSV")
+    return rows, bad
+
+
+def import_statement(text: str, book: str = "real",
+                     limit: int = IMPORT_MAX_ROWS) -> dict:
+    """按对账单导入多笔记录，逐行校验、逐行入库。
+
+    为什么不能"先全部校验完再一次性写"：超卖校验依赖**前面的行已经入账**。
+    分两段做时，第二段里的卖出看不到第一段的买入，于是整张对账单从第一笔
+    卖出起全部报"当时没有持仓" —— 明明是正确数据，却集体被拒。
+    """
+    rows, bad = _parse_statement(text)
+    if len(rows) > limit:
+        raise JournalError(
+            f"单次最多导入 {limit} 行，这次解析出 {len(rows)} 行："
+            f"请把对账单按时间拆成几段再导")
+    names: dict[tuple[str, str], str | None] = {}
+    imported = 0
+    for r in rows:
+        r["book"] = book
+        if not r["name"]:
+            key = (r["code"], r["market"])
+            if key not in names:
+                try:
+                    names[key] = _first_name(r["code"], r["market"], r["kind"])
+                except Exception:      # 名称取不到不影响入库
+                    names[key] = None
+            r["name"] = names[key]
+        try:
+            add_trade(r)
+            imported += 1
+        except JournalError as e:
+            bad.append({"line": None, "reason": str(e),
+                        "raw": f"{r['trade_date']} {r['side']} {r['code']} "
+                               f"{r['price']:g}×{r['shares']:g}"})
+    return {
+        "book": book, "imported": imported, "failed": len(bad),
+        "rows": imported + len(bad), "errors": bad[:50],
+        "note": "逐行入库；失败的行一条都没有写入，原因见 errors",
+    }
 
 
 # ---------------------------------------------------------------- 持仓回放
@@ -195,7 +358,8 @@ def _replay(trades: list[dict]) -> tuple[dict, list[dict], list[dict]]:
             p = pos[key] = {"code": t["code"], "market": t["market"],
                             "kind": t["kind"], "name": t["name"],
                             "shares": 0.0, "cost_total": 0.0,
-                            "cost_ord": 0.0, "strategy": None}
+                            "cost_ord": 0.0, "strategy": None,
+                            "dividend": 0.0}
         if t["kind"] and not p["kind"]:
             p["kind"] = t["kind"]
         if t["name"] and not p["name"]:
@@ -203,6 +367,45 @@ def _replay(trades: list[dict]) -> tuple[dict, list[dict], list[dict]]:
         if t["strategy"]:
             p["strategy"] = t["strategy"]
         amt = t["price"] * t["shares"]
+
+        # ---- 现金分红 ----
+        # 分红是**收益**，不是"成本回冲"。券商 App 常把它摊进成本（成本价变低），
+        # 那只影响"还差多少回本"，会让"我到底赚了多少"看着比实际少。
+        # 这里单列累计分红，再并入已实现收益，两个口径都能对上。
+        if t["side"] == "dividend":
+            if p["shares"] <= _EPS:
+                problems.append({
+                    "id": t["id"], "trade_date": t["trade_date"],
+                    "code": t["code"], "market": t["market"],
+                    "reason": f"{t['trade_date']} 记了一笔 {t['code']} 的分红，"
+                              f"但当时没有持仓（除权日前已清仓？）",
+                })
+                continue
+            if t["shares"] - p["shares"] > _EPS:
+                problems.append({
+                    "id": t["id"], "trade_date": t["trade_date"],
+                    "code": t["code"], "market": t["market"],
+                    "reason": (f"{t['trade_date']} 分红按 {t['shares']:g} 份计算，"
+                               f"但当时只持有 {p['shares']:g} 份"),
+                })
+                continue
+            p["dividend"] += amt - t["fee"]
+            continue
+
+        # ---- 送转股 ----
+        # 份额增加、成本总额不变 ⇒ 每股成本自动摊薄。不产生资金流，
+        # 也不改建仓日权重（送的股不是"新买的一笔"）。
+        if t["side"] == "split":
+            if p["shares"] <= _EPS:
+                problems.append({
+                    "id": t["id"], "trade_date": t["trade_date"],
+                    "code": t["code"], "market": t["market"],
+                    "reason": f"{t['trade_date']} 记了 {t['code']} 的送转，但当时没有持仓",
+                })
+                continue
+            p["shares"] += t["shares"]
+            continue
+
         if t["side"] == "buy":
             new_shares = p["shares"] + t["shares"]
             p["cost_total"] += amt + t["fee"]
@@ -320,6 +523,7 @@ def ledger(book: str = "real", days: int = DEFAULT_DAYS) -> dict:
             "pnl_pct": ((mv / p["cost_total"] - 1) if mv is not None and p["cost_total"]
                         else None),
             "strategy": p["strategy"],
+            "dividend": round(p["dividend"], 2),
             "priced": price is not None,
         })
     positions.sort(key=lambda x: -(x["market_value"] or 0))
@@ -327,7 +531,10 @@ def ledger(book: str = "real", days: int = DEFAULT_DAYS) -> dict:
     priced = [p for p in positions if p["priced"]]
     mv_now = sum(p["market_value"] for p in priced)
     cost_now = sum(p["cost_total"] for p in priced)
-    realized = sum(c["pnl"] for c in closed)
+    realized_trade = sum(c["pnl"] for c in closed)
+    # 分红现金也是**落袋的收益**：只统计卖出盈亏，长持高股息标的会被系统性低估。
+    dividend_income = sum(p["dividend"] for p in pos.values())
+    realized = realized_trade + dividend_income
     gross_buys = sum(t["price"] * t["shares"] + t["fee"]
                      for t in trades if t["side"] == "buy")
     invested = gross_buys - sum(t["price"] * t["shares"] - t["fee"]
@@ -364,12 +571,16 @@ def ledger(book: str = "real", days: int = DEFAULT_DAYS) -> dict:
             "trades": len(trades),
             "buys": sum(1 for t in trades if t["side"] == "buy"),
             "sells": sum(1 for t in trades if t["side"] == "sell"),
+            "dividends": sum(1 for t in trades if t["side"] == "dividend"),
+            "splits": sum(1 for t in trades if t["side"] == "split"),
             "open_count": len(positions),
             "closed_count": len(closed),
             "market_value": round(mv_now, 2) if priced else None,
             "open_cost": round(cost_now, 2) if priced else None,
             "unrealized": round(unreal, 2) if unreal is not None else None,
             "realized": round(realized, 2),
+            "realized_trade": round(realized_trade, 2),
+            "dividend_income": round(dividend_income, 2),
             "invested": round(invested, 2),
             "gross_buys": round(gross_buys, 2),
             "total_pnl": round(total, 2) if total is not None else None,
@@ -395,8 +606,9 @@ def ledger(book: str = "real", days: int = DEFAULT_DAYS) -> dict:
         "failures": failures,
         "gaps": gaps[:20],
         "as_of": as_of,
-        "note": ("已实现盈亏按移动加权平均成本结转，卖出费用已扣；"
-                 "业绩曲线为时间加权收益率，已剔除入金/出金影响"),
+        "note": ("已实现盈亏按移动加权平均成本结转，卖出费用已扣，"
+                 "现金分红计入已实现收益；业绩曲线为时间加权收益率，"
+                 "已剔除入金/出金影响，分红按收益计入"),
     }
 
 
@@ -404,8 +616,10 @@ def _empty_summary() -> dict:
     return {k: None for k in (
         "market_value", "open_cost", "unrealized", "total_pnl", "total_pnl_pct",
         "win_rate", "avg_hold_days", "profit_factor")} | {
-        "trades": 0, "buys": 0, "sells": 0, "open_count": 0, "closed_count": 0,
-        "realized": 0.0, "invested": 0.0, "gross_buys": 0.0,
+        "trades": 0, "buys": 0, "sells": 0, "dividends": 0, "splits": 0,
+        "open_count": 0, "closed_count": 0,
+        "realized": 0.0, "realized_trade": 0.0, "dividend_income": 0.0,
+        "invested": 0.0, "gross_buys": 0.0,
         "win_count": 0, "lose_count": 0,
     }
 
@@ -494,6 +708,13 @@ def _nav_curve(trades: list[dict], pos: dict, levels: dict,
         while cursor < len(pending) and pending[cursor] <= d:
             for t in by_date[pending[cursor]]:
                 k = (t["code"], t["market"])
+                if t["side"] == "split":
+                    # 送转只改份额。价格**不能**拿这笔记录当锚点：
+                    # 那里面存的是"新增份额"，不是价格。
+                    held[k] = held.get(k, 0.0) + t["shares"]
+                    continue
+                if t["side"] == "dividend":
+                    continue        # 份额不变；分红只影响当天的资金流
                 sign = 1 if t["side"] == "buy" else -1
                 held[k] = held.get(k, 0.0) + sign * t["shares"]
                 if held[k] <= _EPS:
@@ -506,7 +727,15 @@ def _nav_curve(trades: list[dict], pos: dict, levels: dict,
         cf = 0.0
         for t in by_date.get(d, []):
             amt = t["price"] * t["shares"]
-            cf += (amt + t["fee"]) if t["side"] == "buy" else -(amt - t["fee"])
+            if t["side"] == "buy":
+                cf += amt + t["fee"]
+            elif t["side"] == "sell":
+                cf -= (amt - t["fee"])
+            elif t["side"] == "dividend":
+                # 分红现金离开这只持仓（不自动再投），所以是**负**资金流：
+                # r = (MV_t − MV_{t−1} − CF) / MV_{t−1} 里 CF 为负，
+                # 等于把分红额加回收益 —— 这正是"分红是收益"的正确算法。
+                cf -= (amt - t["fee"])
 
         mv = 0.0
         missing = []

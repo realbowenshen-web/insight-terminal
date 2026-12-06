@@ -131,7 +131,9 @@ body {
   background: transparent; color: var(--text); cursor: pointer;
   font-size: 12.5px; text-align: left;
 }
-.search-hit:hover { background: #3f7dff18; }
+.search-hit:hover, .search-hit.active { background: #3f7dff18; }
+/* 键盘高亮要跟鼠标悬停长得一样，否则用户分不清"回车会打开哪一行" */
+.search-hit.active { box-shadow: inset 2px 0 0 var(--accent); }
 .hit-code { color: var(--muted); font-variant-numeric: tabular-nums; }
 .hit-pct, .hit-price { text-align: right; font-variant-numeric: tabular-nums; }
 .search-empty { padding: 12px; color: var(--muted); font-size: 12.5px; }
@@ -220,6 +222,13 @@ body {
   font-size: 12px; cursor: pointer; padding: 0 2px;
 }
 .link-btn:hover { text-decoration: underline; }
+
+/* 策略名本身是展开按钮：保留正文黑体感，只借 link-btn 的「无边框可点」 */
+.link-btn.signal-title {
+  color: var(--text); font-size: 12.5px; font-weight: 550;
+  text-align: left; padding: 0;
+}
+.link-btn.signal-title:hover { color: #8fb4ff; }
 .link-btn.danger { color: #ff8080; }
 
 .loading {

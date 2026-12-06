@@ -80,10 +80,32 @@ def _first_name(code: str, market: str, kind: str) -> str | None:
 def evaluate(holdings: list[dict], days: int = 150) -> dict:
     """评估组合。`holdings` 每项：{code, market, kind, shares, cost, name?}。"""
     if not holdings:
+        # 空组合也要回**完整形状**。早先这里直接给 `{}`，前端按有仓的形状
+        # 去读 `curve.map` / `concentration.alerts`，一进页面就抛 TypeError，
+        # 整页被错误边界接住 —— 用户看到的是"这块界面渲染失败了"，
+        # 而真实原因是"你还没有持仓"。空是正常状态，不是异常状态。
         return {
             "positions": [], "total_value": 0.0, "total_cost": 0.0,
-            "pnl": None, "pnl_pct": None, "warnings": ["组合为空"],
-            "metrics": {}, "concentration": {}, "industry": [], "correlation": {},
+            "pnl": None, "pnl_pct": None,
+            "warnings": ["组合为空：先加一只持仓，这里才会有盈亏与风险指标"],
+            "metrics": {
+                "annual_return": None, "max_drawdown": None, "volatility": None,
+                "sharpe": None, "sortino": None, "calmar": None,
+                "win_rate": None, "samples": 0,
+                "basis": "按当前权重回溯，非真实调仓路径",
+            },
+            "concentration": {
+                "hhi": None, "grade": None, "top5": None, "count": 0,
+                "max_weight": None, "alerts": [],
+            },
+            "industry": [],
+            "correlation": {"keys": [], "names": [], "matrix": [], "high_pairs": []},
+            "curve": [],
+            "attribution": [],
+            # 基准要显式给 None：少一个键，前端就可能把 undefined 当成
+            # "基准为空数组"去画一条 0 线，那比不显示更糟。
+            "benchmark": None,
+            "priced_count": 0, "unpriced_count": 0,
             "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
 
