@@ -44,7 +44,7 @@ def _type_label(kind: str | None) -> str:
     return _TYPE_LABEL.get(kind or "", kind or "未知")
 
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 BJ = timezone(timedelta(hours=8))
 
 app = FastAPI(title="InsightTerminal", version=VERSION)
@@ -181,14 +181,19 @@ def diagnostics():
         blk = sources.funds_block(20)
         return {"只数": len(blk["rows"]), "源": blk["source"]}
 
+    def _minute_check() -> dict:
+        """分时自检要报"用的是哪家" —— 兜底生效时用户得知道看到的是谁的数据。"""
+        rows, src = sources.fetch_minute("600519", "sh")
+        return {"点": len(rows), "源": src}
+
     checks: list[tuple[str, Any]] = [
         ("日K · 600519", _kline_check),
         ("全市场快照", _snapshot_check),
-        ("指数", lambda: {"个": len(sources.fetch_indices())}),
+        ("指数", lambda: {"个": len(sources.fetch_indices()[0])}),
         ("行业板块", lambda: _sectors_check("industry")),
         ("概念板块", lambda: _sectors_check("concept")),
         ("场内基金", _funds_check),
-        ("分时 · 600519", lambda: {"点": len(sources.fetch_minute("600519", "sh"))}),
+        ("分时 · 600519", _minute_check),
         ("实时报价 · 600519", lambda: {"价": sources.fetch_quote("600519", "sh")["price"]}),
     ]
     out = []
@@ -217,10 +222,11 @@ def market_overview():
     out: dict[str, Any] = {"as_of": _now_bj()}
 
     try:
-        out["indices"] = sources.fetch_indices()
+        out["indices"], out["indices_source"] = sources.fetch_indices()
         out["indices_error"] = None
     except SourceError as e:
-        out["indices"], out["indices_error"] = None, str(e)
+        out["indices"], out["indices_source"] = None, None
+        out["indices_error"] = str(e)
 
     rows: list[dict] = []
     snap_err: str | None = None
@@ -267,7 +273,8 @@ def market_overview():
 @app.get("/api/indices")
 def indices():
     try:
-        return {"rows": sources.fetch_indices(), "error": None}
+        rows, source = sources.fetch_indices()
+        return {"rows": rows, "source": source, "error": None}
     except SourceError as e:
         raise HTTPException(502, str(e)) from None
 
@@ -531,9 +538,14 @@ def get_stock(symbol: str, limit: int = Query(250, ge=30, le=1000),
 def get_minute(symbol: str):
     code, market = _sym(symbol)
     try:
-        return {"symbol": code, "points": sources.fetch_minute(code, market)}
+        points, source = sources.fetch_minute(code, market)
     except SourceError as e:
         raise HTTPException(502, str(e)) from None
+    return {
+        "symbol": code, "market": market, "points": points, "source": source,
+        # 分时数据属于哪一天：源里没给就是 None，界面显示"—"而不是拿今天硬填
+        "date": next((p["date"] for p in points if p.get("date")), None),
+    }
 
 
 # ============================ 选股 ============================
@@ -602,6 +614,24 @@ class BacktestReq(BaseModel):
     bars: int = Field(500, ge=60, le=1000)
 
 
+class BacktestBatchReq(BaseModel):
+    """同标的 × 多策略。共用一次日K 与一份基准，参数/成本/风控全区间对齐。
+
+    `strategies` 留空 = 跑全部；`params` 按策略名给覆盖（不给就用注册表默认值）。
+    """
+    symbol: str
+    strategies: list[str] = Field(default_factory=list, max_length=8)
+    params: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    initial_cash: float = Field(100_000.0, gt=0)
+    train_ratio: float = Field(0.7, gt=0.2, lt=0.9)
+    stop_loss_pct: float | None = 0.08
+    take_profit_pct: float | None = 0.25
+    trailing_stop_pct: float | None = None
+    commission_rate: float | None = None
+    slippage_bps: float | None = None
+    bars: int = Field(500, ge=60, le=1000)
+
+
 def _benchmark(bars: list[Bar]) -> dict:
     """同区间买入并持有 —— 回测不跟基准比就没有意义。"""
     close = [b.close for b in bars if b.close]
@@ -611,6 +641,35 @@ def _benchmark(bars: list[Bar]) -> dict:
         "buy_hold_return": round(close[-1] / close[0] - 1, 4),
         "buy_hold_max_dd": None if (x := ind.max_drawdown(close)) is None else round(x, 4),
     }
+
+
+def _bt_cfg(req: Any) -> tuple[BacktestConfig, CostModel]:
+    """成本/风控/样本切分三项配置。单跑与批量共用一份，避免两处默认值漂移。"""
+    cost = CostModel()
+    if req.commission_rate is not None:
+        cost.commission_rate = req.commission_rate
+    if req.slippage_bps is not None:
+        cost.slippage_bps = req.slippage_bps
+    cfg = BacktestConfig(
+        initial_cash=req.initial_cash, cost=cost,
+        risk=RiskConfig(stop_loss_pct=req.stop_loss_pct,
+                        take_profit_pct=req.take_profit_pct,
+                        trailing_stop_pct=req.trailing_stop_pct),
+        train_ratio=req.train_ratio,
+    )
+    return cfg, cost
+
+
+def _bt_bars(s: dict, bars: int) -> list[Bar]:
+    """把日K行集转成回测 bar；收盘为空的根直接剔除（不许补 0 冒充真实价格）。"""
+    out = [
+        Bar(date=r[0], open=r[1] or 0.0, close=r[2] or 0.0, high=r[3] or 0.0,
+            low=r[4] or 0.0, volume=r[5])
+        for r in s["rows"] if r[2] is not None
+    ][-bars:]
+    if len(out) < 60:
+        raise HTTPException(400, f"数据不足：{len(out)} 根，至少 60 根")
+    return out
 
 
 @app.post("/api/backtest")
@@ -624,31 +683,14 @@ def backtest(req: BacktestReq):
     except SourceError as e:
         raise HTTPException(502, f"日K取不到：{e}") from None
 
-    bars = [
-        Bar(date=r[0], open=r[1] or 0.0, close=r[2] or 0.0, high=r[3] or 0.0,
-            low=r[4] or 0.0, volume=r[5])
-        for r in s["rows"] if r[2] is not None
-    ][-req.bars:]
-    if len(bars) < 60:
-        raise HTTPException(400, f"数据不足：{len(bars)} 根，至少 60 根")
+    bars = _bt_bars(s, req.bars)
 
     try:
         fn = build(req.strategy, req.params)
     except ValueError as e:
         raise HTTPException(400, str(e)) from None
 
-    cost = CostModel()
-    if req.commission_rate is not None:
-        cost.commission_rate = req.commission_rate
-    if req.slippage_bps is not None:
-        cost.slippage_bps = req.slippage_bps
-    cfg = BacktestConfig(
-        initial_cash=req.initial_cash, cost=cost,
-        risk=RiskConfig(stop_loss_pct=req.stop_loss_pct,
-                        take_profit_pct=req.take_profit_pct,
-                        trailing_stop_pct=req.trailing_stop_pct),
-        train_ratio=req.train_ratio,
-    )
+    cfg, cost = _bt_cfg(req)
 
     try:
         result = Backtester(code, bars, fn, cfg).run()
@@ -707,21 +749,108 @@ def backtest(req: BacktestReq):
     return payload
 
 
+@app.post("/api/backtest/batch")
+def backtest_batch(req: BacktestBatchReq):
+    """同一只票 × 多个策略，共用一次日K、一份基准、一套成本假设。
+
+    为什么必须共用：各跑各的会出现"区间不同、基准不同、参数不同"的三重不可比，
+    表格里排在前面的那只可能只是恰好赶上了一段好行情。
+    """
+    code, market = _sym(req.symbol)
+    keys = req.strategies or list(STRATEGIES)
+    unknown = [k for k in keys if k not in STRATEGIES]
+    if unknown:
+        raise HTTPException(400, f"未知策略: {unknown}；可用: {list(STRATEGIES)}")
+
+    try:
+        s = _kline_series(code, market, want=max(req.bars, 500))
+    except SourceError as e:
+        raise HTTPException(502, f"日K取不到：{e}") from None
+
+    bars = _bt_bars(s, req.bars)
+    bench = _benchmark(bars)
+    cfg, cost = _bt_cfg(req)
+    split_idx = int(len(bars) * req.train_ratio)
+
+    rows = []
+    for key in keys:
+        # 用注册表默认值补齐后再算、再回传。`build()` 内部也会补，
+        # 但响应里必须是**实际生效的完整参数** —— 否则用户从结果里读不到
+        # slow=20，想照着复现都复现不出来。
+        base = dict(STRATEGIES[key].get("params") or {})
+        base.update(req.params.get(key) or {})
+        try:
+            fn = build(key, base)
+            result = Backtester(code, bars, fn, cfg).run()
+        except (ValueError, TypeError) as e:
+            rows.append({"strategy": key, "strategy_name": STRATEGIES[key]["name"],
+                         "params": base, "stats": None, "oos_stats": None,
+                         "error": str(e), "warnings": [], "equity": []})
+            continue
+
+        stats = result.stats
+        if stats.get("total_return") is not None and bench["buy_hold_return"] is not None:
+            stats["excess_return"] = round(
+                stats["total_return"] - bench["buy_hold_return"], 4)
+        rows.append({
+            "strategy": key, "strategy_name": STRATEGIES[key]["name"],
+            "params": base, "stats": stats, "oos_stats": result.oos_stats,
+            "warnings": result.warnings,
+            # 曲线只留日期与权益：归一化交给前端（起点=1），避免后端算两套口径
+            "equity": [{"date": p["date"], "equity": p["equity"]}
+                       for p in result.equity_curve],
+        })
+
+    # 按总收益降序，收益为空/报错的排最后 —— 表格第一行应当是这次最好的那只。
+    # 不能用 `x["stats"]["total_return"] or -9`：收益恰好 0 是合法值，会被当成缺失。
+    def _rank(x: dict) -> float:
+        tr = (x["stats"] or {}).get("total_return")
+        return tr if tr is not None else float("-inf")
+
+    rows.sort(key=_rank, reverse=True)
+
+    return {
+        "symbol": code, "market": market,
+        "bars": len(bars),
+        "range": {"start": bars[0].date, "end": bars[-1].date},
+        "split_date": bars[split_idx].date if split_idx < len(bars) else None,
+        "source": s["source"],
+        "benchmark": bench,
+        "strategies": rows,
+        "config": {
+            "initial_cash": req.initial_cash, "train_ratio": req.train_ratio,
+            "stop_loss_pct": req.stop_loss_pct,
+            "take_profit_pct": req.take_profit_pct,
+            "trailing_stop_pct": req.trailing_stop_pct,
+            "commission_rate": cost.commission_rate,
+            "slippage_bps": cost.slippage_bps,
+        },
+        "as_of": _now_bj(),
+    }
+
+
 @app.get("/api/backtest/runs")
 def backtest_runs(limit: int = Query(20, ge=1, le=100)):
     conn = connect()
     try:
         recs = conn.execute(
-            "SELECT id, code, strategy, stats_json, oos_json, created_at, warnings "
-            "FROM backtest_runs ORDER BY id DESC LIMIT ?", [limit]
+            "SELECT id, code, strategy, stats_json, oos_json, created_at, warnings,"
+            " params_json, config_json"
+            " FROM backtest_runs ORDER BY id DESC LIMIT ?", [limit]
         ).fetchall()
     finally:
         conn.close()
     return {"rows": [
         {"id": r[0], "code": r[1], "strategy": r[2],
+         "strategy_name": STRATEGIES.get(r[2], {}).get("name", r[2]),
          "stats": json.loads(r[3]) if r[3] else None,
          "oos_stats": json.loads(r[4]) if r[4] else None,
-         "created_at": r[5], "warnings": r[6]}
+         "created_at": r[5], "warnings": r[6],
+         # 参数与配置要回传：只给一行收益数字，用户没法判断"那次是怎么跑的"，
+         # 也没法一键复现 —— 历史就成了只能看不能用的摆设。
+         "params": json.loads(r[7]) if r[7] else {},
+         "config": json.loads(r[8]) if r[8] else {},
+         }
         for r in recs
     ]}
 

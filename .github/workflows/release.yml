@@ -55,7 +55,10 @@ jobs:
       - name: Setup Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          targets: ${{ matrix.triple }}
+          # 该 action 的参数名是 `target`（单数）。写成 `targets` 会被静默忽略
+          # （CI annotation: Unexpected input(s) 'targets'），一旦换成需要真交叉编译的
+          # runner 就会在编译阶段才报错。
+          target: ${{ matrix.triple }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2

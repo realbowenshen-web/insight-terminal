@@ -103,7 +103,7 @@ def _http_get(url: str, params: dict | None = None, **kw: Any):
     return _session.get(url, params=params, **kw)
 
 
-def _get_json_any(url: str, params: dict, source: str):
+def _get_json_any(url: str, params: dict, source: str, **kw: Any):
     """取 JSON 并完成"传输层 + 拦截页"两道判定，**不限定顶层是对象还是数组**。
 
     为什么要拆出来：新浪日K接口（getKLineData）顶层是**数组**，早先只有
@@ -113,7 +113,7 @@ def _get_json_any(url: str, params: dict, source: str):
     WAF 判定必须两条路共用：返回 HTML 拦截页时要报"疑似拦截页"而不是"空数据"。
     """
     try:
-        r = _http_get(url, params)
+        r = _http_get(url, params, **kw)
     except requests.RequestException as e:
         raise SourceError(source, f"网络失败: {e}") from None
     if r.status_code != 200:
@@ -124,8 +124,8 @@ def _get_json_any(url: str, params: dict, source: str):
         raise SourceError(source, "返回非 JSON（疑似拦截页），按源故障处理") from None
 
 
-def _get_json(url: str, params: dict, source: str) -> dict:
-    data = _get_json_any(url, params, source)
+def _get_json(url: str, params: dict, source: str, **kw: Any) -> dict:
+    data = _get_json_any(url, params, source, **kw)
     if not isinstance(data, dict):
         raise SourceError(source, f"报文结构不符: {str(data)[:120]}")
     return data
@@ -410,22 +410,104 @@ def fetch_kline_daily(code: str, market: str,
 
 # ---------- 分时 ----------
 
-def fetch_minute(code: str, market: str) -> list[dict]:
-    """当日分时：时间/价/量。"""
+def _minute_eastmoney(code: str, market: str) -> list[dict]:
+    """东财分时。`f51`时间 `f53`价 `f56`量（手）`f58`均价。"""
     data = _get_json(
         "https://push2.eastmoney.com/api/qt/stock/trends2/get",
         {"secid": to_secid(code, market), "fields1": "f1",
-         "fields2": "f51,f53,f56", "iscr": 0, "ndays": 1},
+         "fields2": "f51,f53,f56,f58", "iscr": 0, "ndays": 1},
         "eastmoney",
     )
     trends = (data.get("data") or {}).get("trends") or []
     out = []
     for t in trends:
         p = t.split(",")
-        out.append({"time": p[0][-5:] if p else "",
-                    "price": _num(p[1]) if len(p) > 1 else None,
-                    "volume": _num(p[2]) if len(p) > 2 else None})
+        if len(p) < 3:
+            continue
+        out.append({"date": p[0][:10] or None, "time": p[0][-5:],
+                    "price": _num(p[1]), "volume": _num(p[2]),
+                    "avg": _num(p[3]) if len(p) > 3 else None})
     return out
+
+
+def _minute_tencent(code: str, market: str) -> list[dict]:
+    """腾讯分时。报文 `"0930 1489.88 726 108165288.00"` = 时刻/价/累计量(手)/累计额。
+
+    量必须**差分**成每分钟增量 —— 直接上屏会让成交量柱子一路单调变高，
+    看起来像"尾盘放天量"。均价用累计额÷累计股数，源里没有单独字段。
+    """
+    sym = f"{market}{code}"
+    data = _get_json(
+        "https://web.ifzq.gtimg.cn/appstock/app/minute/query",
+        {"code": sym}, "tencent",
+        headers={"Referer": "https://gu.qq.com/"},
+    )
+    node = ((data.get("data") or {}).get(sym) or {}).get("data") or {}
+    rows = node.get("data") or []
+    day = node.get("date")
+    day = f"{day[:4]}-{day[4:6]}-{day[6:8]}" if isinstance(day, str) and len(day) == 8 else None
+    out = []
+    prev_vol = 0.0
+    cum_amount = 0.0
+    for line in rows:
+        p = str(line).split()
+        if len(p) < 3:
+            continue
+        cum_vol = _num(p[2])
+        amt = _num(p[3]) if len(p) > 3 else None
+        if amt is not None:
+            cum_amount = amt
+        vol = None if cum_vol is None else max(0.0, cum_vol - prev_vol)
+        if cum_vol is not None:
+            prev_vol = max(prev_vol, cum_vol)
+        # 一手 = 100 股，均价 = 累计成交额 / 累计成交股数
+        avg = round(cum_amount / (cum_vol * 100), 4) if cum_vol and cum_amount else None
+        out.append({"date": day, "time": f"{p[0][:2]}:{p[0][2:]}",
+                    "price": _num(p[1]), "volume": vol, "avg": avg})
+    return out
+
+
+def _minute_sina(code: str, market: str) -> list[dict]:
+    """新浪分时。量给的是**股**，统一折成手与另两家对齐。"""
+    data = _get_json_any(
+        "https://quotes.sina.cn/cn/api/openapi.php/CN_MinlineService.getMinlineData",
+        {"symbol": f"{market}{code}", "scale": 1, "dpc": 1}, "sina",
+    )
+    block = (data.get("result") or {}) if isinstance(data, dict) else {}
+    rows = block.get("data") or []
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        v = _num(r.get("v"))
+        m = str(r.get("m") or "")
+        out.append({"date": None, "time": m[:5],
+                    "price": _num(r.get("p")),
+                    "volume": None if v is None else round(v / 100, 2),
+                    "avg": _num(r.get("avg_p"))})
+    return out
+
+
+def fetch_minute(code: str, market: str) -> tuple[list[dict], str]:
+    """当日分时：东财 → 腾讯 → 新浪。返回 (行集, 源名)。
+
+    为什么必须三家：分时只有一家时，东财 `push2` 一被拒整块图就空白，
+    而同一时段腾讯/新浪都还活着（2026-12-06 实测）。源名要一路传到界面，
+    因为三家给的量口径不同（东财手/腾讯手/新浪股），不标出来等于混着用。
+    """
+    errors = []
+    for name, fn in (("eastmoney", _minute_eastmoney),
+                     ("tencent", _minute_tencent),
+                     ("sina", _minute_sina)):
+        try:
+            rows = fn(code, market)
+        except SourceError as e:
+            errors.append(str(e))
+            continue
+        if rows:
+            return rows, name
+        errors.append(f"[{name}] 分时为空")
+    raise SourceError("all", "；".join(errors))
 
 
 def fetch_quote_sina(code: str, market: str) -> dict:
@@ -820,7 +902,7 @@ INDEX_SECIDS = {
 }
 
 
-def fetch_indices() -> list[dict]:
+def _indices_eastmoney() -> list[dict]:
     data = _get_json(
         "https://push2.eastmoney.com/api/qt/ulist.np/get",
         {"fltt": 2, "invt": 2, "fields": "f1,f2,f3,f4,f6,f12,f13,f14",
@@ -833,6 +915,53 @@ def fetch_indices() -> list[dict]:
                     "price": _num(x.get("f2")), "change_pct": _num(x.get("f3")),
                     "change": _num(x.get("f4")), "amount": _num(x.get("f6"))})
     return out
+
+
+def _indices_tencent() -> list[dict]:
+    """腾讯指数报价（兜底）。GBK 文本 `v_sh000001="1~上证指数~000001~…"`。
+
+    字段下标固定：1 名称、2 代码、3 现价、31 涨跌额、32 涨跌幅%、37 成交额（万元）。
+    东财 `push2` 与 `push2his` 会同时段 RemoteDisconnected，只挂一家时整个总览页
+    顶部的指数条直接消失（`indices: null`），用户以为平台坏了。
+    """
+    syms = ",".join(
+        ("sh" if secid.startswith("1.") else "sz") + secid.split(".", 1)[1]
+        for secid in INDEX_SECIDS.values()
+    )
+    r = _http_get("https://qt.gtimg.cn/", {"q": syms}, timeout=8)
+    if r.status_code != 200:
+        raise SourceError("tencent", f"HTTP {r.status_code}")
+    text = r.content.decode("gbk", errors="replace")
+    out = []
+    for line in text.split(";"):
+        if "=" not in line or '"' not in line:
+            continue
+        body = line.split('="', 1)[1].rstrip('"')
+        p = body.split("~")
+        if len(p) < 38:
+            continue
+        out.append({"code": p[2], "name": p[1],
+                    "price": _num(p[3]), "change_pct": _num(p[32]),
+                    "change": _num(p[31]),
+                    # 源给的是万元，统一折成元（东财给元）
+                    "amount": None if _num(p[37]) is None else _num(p[37]) * 1e4})
+    return out
+
+
+def fetch_indices() -> tuple[list[dict], str]:
+    """六大指数：东财 → 腾讯。返回 (行集, 源名)。"""
+    errors = []
+    for name, fn in (("eastmoney", _indices_eastmoney),
+                     ("tencent", _indices_tencent)):
+        try:
+            rows = fn()
+        except SourceError as e:
+            errors.append(str(e))
+            continue
+        if rows:
+            return rows, name
+        errors.append(f"[{name}] 指数为空")
+    raise SourceError("all", "；".join(errors))
 
 
 # ---------- 板块 ----------

@@ -121,6 +121,24 @@ export interface StockDetail {
   as_of: string;
 }
 
+export interface MinutePoint {
+  date: string | null;
+  time: string;
+  price: number | null;
+  /** 该分钟增量成交量（手） */
+  volume: number | null;
+  /** 当日累计均价 */
+  avg: number | null;
+}
+
+export interface MinuteData {
+  symbol: string;
+  market: string;
+  points: MinutePoint[];
+  source: string;
+  date: string | null;
+}
+
 export interface IndexRow {
   code: string; name: string;
   price: number | null; change_pct: number | null;
@@ -267,6 +285,43 @@ export interface BacktestResult {
 export interface StrategyMeta {
   key: string; name: string; desc: string;
   params: Record<string, number>;
+}
+
+export interface BacktestBatchRow {
+  strategy: string;
+  strategy_name: string;
+  params: Record<string, number>;
+  stats: BacktestStats | null;
+  oos_stats: BacktestStats | null;
+  warnings: string[];
+  equity: { date: string; equity: number }[];
+  error?: string;
+}
+
+export interface BacktestBatchResult {
+  symbol: string;
+  market: string;
+  bars: number;
+  range: { start: string; end: string };
+  split_date: string | null;
+  source: string | null;
+  benchmark: { buy_hold_return: number | null; buy_hold_max_dd: number | null };
+  strategies: BacktestBatchRow[];
+  config: Record<string, number | null>;
+  as_of: string;
+}
+
+export interface BacktestRunRow {
+  id: number;
+  code: string;
+  strategy: string;
+  strategy_name: string;
+  stats: BacktestStats | null;
+  oos_stats: BacktestStats | null;
+  created_at: string;
+  warnings: string | null;
+  params: Record<string, number>;
+  config: Record<string, number | null>;
 }
 
 export interface TimingIndex {
@@ -728,10 +783,21 @@ export const api = {
   scan: (body: Record<string, unknown>) =>
     req<ScanResult>("/api/scan", { method: "POST", body: JSON.stringify(body) }),
 
+  minute: (symbol: string) =>
+    req<MinuteData>(`/api/minute/${encodeURIComponent(symbol)}`),
+
   backtest: (body: Record<string, unknown>) =>
     req<BacktestResult>("/api/backtest", {
       method: "POST", body: JSON.stringify(body),
     }),
+
+  backtestBatch: (body: Record<string, unknown>) =>
+    req<BacktestBatchResult>("/api/backtest/batch", {
+      method: "POST", body: JSON.stringify(body),
+    }),
+
+  backtestRuns: (limit = 20) =>
+    req<{ rows: BacktestRunRow[] }>("/api/backtest/runs" + qs({ limit })),
 
   strategies: () => req<{ rows: StrategyMeta[] }>("/api/strategies"),
 

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { Bar } from "../api";
+import type { Bar, MinutePoint } from "../api";
 import { fmt, pct } from "../lib/format";
 
 /** 监听容器宽度，让 SVG 用真实像素而不是被非等比拉伸。 */
@@ -399,6 +399,9 @@ export function MultiLineChart({
   const x = (i: number) => padL + (i / Math.max(1, n - 1)) * w;
   const y = (v: number) => padT + (1 - (v - lo) / Math.max(1e-9, hi - lo)) * h;
   const fy = fmtY ?? ((v: number) => v.toFixed(2));
+  // 曲线多于 4 条时不再逐条标终值：8 条线在右边缘会叠成一团，
+  // 具体数值由下方图例与表格给，图上只保留"谁在上面"。
+  const showEndLabels = valid.length <= 4;
   const first = valid[0]?.points[0]?.date ?? "";
   const lastDate = valid[0]?.points[valid[0].points.length - 1]?.date ?? "";
 
@@ -417,10 +420,12 @@ export function MultiLineChart({
           return (
             <g key={s.name}>
               <path d={d} fill="none" stroke={s.color} strokeWidth={1.6} />
-              <text x={padL + w + 6} y={y(lp.value) + 3.5} className="axis-text"
-                style={{ fill: s.color }}>
-                {fy(lp.value)}
-              </text>
+              {showEndLabels ? (
+                <text x={padL + w + 6} y={y(lp.value) + 3.5} className="axis-text"
+                  style={{ fill: s.color }}>
+                  {fy(lp.value)}
+                </text>
+              ) : null}
             </g>
           );
         })}
@@ -502,6 +507,107 @@ export function BandChart({
         <text x={padL} y={height - 4} className="axis-text">{points[0].date}</text>
         <text x={padL + w} y={height - 4} className="axis-text" textAnchor="end">{last.date}</text>
       </svg>
+    </div>
+  );
+}
+
+/** 分时：价格线 + 均价线 + 分钟量柱。
+ *
+ * 为什么不用 LineChart：分时的横轴是**时间刻度**而不是日期，
+ * 且必须给出"相对昨收涨了还是跌了"—— 参考线定在昨收，
+ * 线色随涨跌切换（A 股红涨绿跌）。抽成独立组件而不是往 LineChart 塞开关，
+ * 是因为两者对齐语义不同：分时按点位等距，日K 按交易日等距。
+ */
+export function IntradayChart({
+  points, prevClose, height = 250,
+}: {
+  points: MinutePoint[];
+  prevClose?: number | null;
+  height?: number;
+}) {
+  const [ref, width] = useWidth<HTMLDivElement>();
+  const padL = 8, padR = 56, padT = 10, padB = 16;
+  const volH = Math.round(height * 0.22);
+  const h = height - padT - padB - volH - 6;
+  const w = Math.max(10, width - padL - padR);
+  const px = points.map((p) => p.price).filter((v): v is number => v !== null);
+  if (!width || px.length < 2) {
+    return <div ref={ref} className="chart-empty" style={{ height }}>
+      {width ? "该标的当日没有分时数据" : ""}
+    </div>;
+  }
+  const avgs = points.map((p) => p.avg).filter((v): v is number => v !== null);
+  const base = prevClose ?? null;
+  const lo0 = Math.min(...px, ...(avgs.length ? avgs : px), ...(base ? [base] : []));
+  const hi0 = Math.max(...px, ...(avgs.length ? avgs : px), ...(base ? [base] : []));
+  const pad = (hi0 - lo0) * 0.06 || Math.abs(hi0) * 0.01 || 1;
+  const lo = lo0 - pad, hi = hi0 + pad;
+  const x = (i: number) => padL + (i / Math.max(1, points.length - 1)) * w;
+  const y = (v: number) => padT + (1 - (v - lo) / Math.max(1e-9, hi - lo)) * h;
+
+  const lastPrice = px[px.length - 1];
+  const tone = base === null ? "var(--accent)"
+    : base > 0 && lastPrice > base ? "var(--up)"
+      : base > 0 && lastPrice < base ? "var(--down)" : "var(--flat)";
+
+  const path = (sel: (p: MinutePoint) => number | null) => {
+    let d = "";
+    let pen = false;
+    points.forEach((p, i) => {
+      const v = sel(p);
+      if (v === null || !Number.isFinite(v)) { pen = false; return; }
+      d += `${pen ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)} `;
+      pen = true;
+    });
+    return d.trim();
+  };
+  const main = path((p) => p.price);
+  const avgLine = path((p) => p.avg);
+
+  const vols = points.map((p) => p.volume ?? 0);
+  const vmax = Math.max(1e-9, ...vols);
+  const bw = Math.max(0.6, (w / Math.max(1, points.length)) * 0.72);
+  const vBase = height - padB;
+
+  // 时间轴取三个刻度：首、中、尾 —— 源不同点数不同，按序号取比按固定时刻稳
+  const ticks = [0, Math.floor(points.length / 2), points.length - 1];
+
+  return (
+    <div ref={ref} className="chart-wrap" style={{ height }}>
+      <svg width={width} height={height} className="chart">
+        {base !== null ? (
+          <>
+            <line x1={padL} x2={padL + w} y1={y(base)} y2={y(base)}
+              className="baseline" strokeDasharray="4 4" />
+            <text x={padL + w + 6} y={y(base) + 3.5} className="axis-text">
+              {fmt(base)}
+            </text>
+          </>
+        ) : null}
+        <path d={main} fill="none" stroke={tone} strokeWidth={1.5} />
+        {avgLine ? <path d={avgLine} fill="none" stroke="var(--warn)"
+          strokeWidth={1.1} opacity={0.9} /> : null}
+        {vols.map((v, i) => (
+          <rect key={i} x={x(i) - bw / 2} y={vBase - (v / vmax) * (volH - 2)}
+            width={bw} height={Math.max(0, (v / vmax) * (volH - 2))}
+            fill={tone} opacity={0.55} />
+        ))}
+        {ticks.map((i) => (
+          <text key={i} x={x(i)} y={height - 3} className="axis-text"
+            textAnchor={i === 0 ? "start" : i === points.length - 1 ? "end" : "middle"}>
+            {points[i].time}
+          </text>
+        ))}
+        <text x={padL + w + 6} y={y(lastPrice) + 3.5}
+          className="axis-text hot">{fmt(lastPrice)}</text>
+      </svg>
+      <div className="chart-legend">
+        <span className="lg-item"><i style={{ background: tone }} />价格</span>
+        <span className="lg-item"><i style={{ background: "var(--warn)" }} />均价</span>
+        {base !== null ? (
+          <span className="lg-item"><i className="dash" />昨收 {fmt(base)}</span>
+        ) : null}
+      </div>
     </div>
   );
 }

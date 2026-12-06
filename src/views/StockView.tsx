@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  api, type HolderResult, type StockDetail, type StockFlow, type StockValuation,
+  api, type HolderResult, type MinuteData, type StockDetail, type StockFlow, type StockValuation,
 } from "../api";
-import { CandleChart } from "../components/Charts";
+import { CandleChart, IntradayChart } from "../components/Charts";
 import {
   AddPosition, Badge, Chg, ErrorBox, Loading, Panel, Segmented, Stat,
 } from "../components/ui";
@@ -35,6 +35,8 @@ export function StockView({
   const [flowErr, setFlowErr] = useState<string | null>(null);
   const [holders, setHolders] = useState<HolderResult | null>(null);
   const [holdersErr, setHoldersErr] = useState<string | null>(null);
+  const [minute, setMinute] = useState<MinuteData | null>(null);
+  const [minuteErr, setMinuteErr] = useState<string | null>(null);
 
   const load = useCallback(async (refresh = false) => {
     setLoading(true);
@@ -54,6 +56,7 @@ export function StockView({
   useEffect(() => {
     let alive = true;
     setVal(null); setValErr(null); setFlow(null); setFlowErr(null);
+    setMinute(null); setMinuteErr(null);
     void (async () => {
       try {
         const v = await api.valStock(symbol);
@@ -78,6 +81,20 @@ export function StockView({
         if (alive) setHolders(h);
       } catch (e) {
         if (alive) setHoldersErr(e instanceof Error ? e.message : String(e));
+      }
+    })();
+    return () => { alive = false; };
+  }, [symbol]);
+
+  // 分时单独取、单独容错：盘中高频刷新，源挂了也只该这一块空
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const m = await api.minute(symbol);
+        if (alive) setMinute(m);
+      } catch (e) {
+        if (alive) setMinuteErr(e instanceof Error ? e.message : String(e));
       }
     })();
     return () => { alive = false; };
@@ -159,6 +176,20 @@ export function StockView({
         <Stat label="总市值" value={money(q?.market_cap)} />
         <Stat label="流通市值" value={money(q?.float_cap)} />
       </div>
+
+      <Panel
+        title="分时"
+        extra={
+          <span className="muted tiny">
+            {minute?.date ?? "—"}
+            {minute ? ` · 源 ${minute.source}` : ""}
+          </span>
+        }
+      >
+        {minuteErr ? <ErrorBox error={minuteErr} /> : !minute ? <Loading text="正在取分时…" /> : (
+          <IntradayChart points={minute.points} prevClose={q?.prev_close ?? null} />
+        )}
+      </Panel>
 
       <Panel
         title="日K"

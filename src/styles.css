@@ -188,6 +188,8 @@ body {
 .cell-code { font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .err-cell { color: #ff8f8f; font-size: 11.5px; text-align: left; max-width: 320px; }
 .scroll-y { max-height: 380px; overflow: auto; }
+/* 宽表横向滚动：8 列以上在窄窗口里会被挤成一团，宁可滚不要断行 */
+.scroll-x { overflow-x: auto; }
 
 .metric-tbl td:nth-child(n+2), .metric-tbl th:nth-child(n+2) { text-align: right; }
 

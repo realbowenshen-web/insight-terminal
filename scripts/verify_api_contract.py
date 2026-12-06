@@ -10,11 +10,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import urllib.parse
 import urllib.request
 
-BASE = "http://127.0.0.1:17877"
+#: 默认打开发用的 17877；端口被别的进程（如已装的打包版 sidecar）占住时
+#: 用 `INSIGHT_API=http://127.0.0.1:17878` 指到另起的那个，不必去杀用户正在用的应用。
+BASE = os.environ.get("INSIGHT_API", "http://127.0.0.1:17877").rstrip("/")
 TIMEOUT = 40
 
 
@@ -222,6 +225,37 @@ def main() -> int:
     check("组合.归因", pe, ["attribution.0.contrib"])
     check("组合.行业", pe, ["industry.0.weight"])
     check("组合.估值", pe, ["valuation.coverage"])
+
+    # ---- 分时（东财→腾讯→新浪 三级兜底） ----
+    mn = get("/api/minute/sh600519")
+    check("分时", mn, ["points.0.time", "points.0.price", "points.0.volume",
+                       "points.0.avg", "source", "date"])
+
+    # ---- 回测：单策略 / 横向对比 / 历史 ----
+    bt = post("/api/backtest", {"symbol": "600519", "strategy": "ma_cross",
+                                "bars": 300, "initial_cash": 300000})
+    check("回测.单策略", bt, ["stats.total_return", "stats.max_drawdown",
+                              "oos_stats.total_return", "benchmark.buy_hold_return",
+                              "equity_curve.0.equity", "trades", "run_id",
+                              "split_date", "warnings"])
+    bb = post("/api/backtest/batch", {
+        "symbol": "600519", "bars": 300, "initial_cash": 300000,
+        "strategies": ["ma_cross", "macd_cross", "rsi_reversal"]})
+    check("回测.对比", bb, ["strategies.0.strategy", "strategies.0.strategy_name",
+                            "strategies.0.params", "strategies.0.stats.total_return",
+                            "strategies.0.stats.excess_return",
+                            "strategies.0.stats.max_drawdown",
+                            "strategies.0.equity.0.equity",
+                            "benchmark.buy_hold_return", "range.start",
+                            "split_date", "bars"])
+    if len(bb.get("strategies") or []) != 3:
+        FAILS.append("回测.对比：要求的 3 个策略没有全回来")
+    runs = get("/api/backtest/runs?limit=5")
+    rows_check("回测.历史", runs, ["id", "code", "strategy_name", "created_at",
+                                  "params", "config"])
+    # 历史里的 config 必须能回填，否则"一键复现"是空话
+    if runs.get("rows") and "initial_cash" not in (runs["rows"][0].get("config") or {}):
+        FAILS.append("回测.历史：config 里没有 initial_cash，回填会丢本金")
 
     # ---- 自选池（股票 + 场外基金同池） ----
     wl = get("/api/watchlist")

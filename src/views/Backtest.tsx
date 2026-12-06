@@ -1,13 +1,22 @@
 import { useEffect, useState } from "react";
-import { api, type BacktestResult, type StrategyMeta } from "../api";
-import { EquityChart } from "../components/Charts";
-import { Badge, Empty, ErrorBox, Loading, Panel, Stat } from "../components/ui";
+import {
+  api, type BacktestBatchResult, type BacktestResult, type BacktestRunRow,
+  type StrategyMeta,
+} from "../api";
+import { EquityChart, MultiLineChart } from "../components/Charts";
+import { Badge, Empty, ErrorBox, Loading, Panel, Segmented, Stat } from "../components/ui";
 import { fmt, money, pct, ratio } from "../lib/format";
 
 const REASON: Record<string, string> = {
   signal: "策略信号", stop_loss: "止损", take_profit: "止盈",
   trailing: "移动止损", eod: "期末平仓",
 };
+
+/** 对比曲线的配色。顺序固定 —— 同一策略在两次运行中必须是同一个颜色。 */
+const LINE_COLORS = [
+  "var(--ma5)", "var(--ma10)", "var(--ma20)", "var(--ma60)",
+  "var(--accent)", "var(--warn)", "var(--up)", "var(--down)",
+];
 
 function Metric({
   label, a, b, c, isPct = true, digits = 2,
@@ -48,6 +57,12 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
   const [res, setRes] = useState<BacktestResult | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // 横向对比：同一只票、同一区间、同一套成本，只看策略差异
+  const [mode, setMode] = useState("single");
+  const [picked, setPicked] = useState<string[]>([]);
+  const [batch, setBatch] = useState<BacktestBatchResult | null>(null);
+  const [batchErr, setBatchErr] = useState<string | null>(null);
+  const [runs, setRuns] = useState<BacktestRunRow[]>([]);
 
   useEffect(() => { setSym(symbol); }, [symbol]);
 
@@ -56,6 +71,7 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
       try {
         const r = await api.strategies();
         setMeta(r.rows);
+        setPicked(r.rows.map((x) => x.key));
         const first = r.rows.find((x) => x.key === "ma_cross") ?? r.rows[0];
         if (first) { setKey(first.key); setParams({ ...first.params }); }
       } catch (e) {
@@ -63,6 +79,17 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
       }
     })();
   }, []);
+
+  const loadRuns = async () => {
+    try {
+      setRuns((await api.backtestRuns(20)).rows);
+    } catch {
+      // 历史是附加信息，取不到不该盖掉主结果
+      setRuns([]);
+    }
+  };
+
+  useEffect(() => { void loadRuns(); }, []);
 
   const current = meta.find((m) => m.key === key);
 
@@ -89,9 +116,34 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
         bars: Number(bars) || 500,
       };
       setRes(await api.backtest(body));
+      void loadRuns();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
       setRes(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runBatch = async () => {
+    setBusy(true);
+    setBatchErr(null);
+    try {
+      const body = {
+        symbol: sym.trim(),
+        strategies: picked,
+        initial_cash: Number(cash) || 100000,
+        train_ratio: Number(trainRatio) || 0.7,
+        stop_loss_pct: stopLoss.trim() ? Number(stopLoss) : null,
+        take_profit_pct: takeProfit.trim() ? Number(takeProfit) : null,
+        trailing_stop_pct: trailing.trim() ? Number(trailing) : null,
+        slippage_bps: slippage.trim() ? Number(slippage) : null,
+        bars: Number(bars) || 500,
+      };
+      setBatch(await api.backtestBatch(body));
+    } catch (e) {
+      setBatchErr(e instanceof Error ? e.message : String(e));
+      setBatch(null);
     } finally {
       setBusy(false);
     }
@@ -104,17 +156,24 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
 
   return (
     <div className="stack">
-      <Panel title="回测设置">
+      <Panel title="回测设置" extra={
+        <Segmented options={[
+          { value: "single", label: "单策略" },
+          { value: "batch", label: "横向对比" },
+        ]} value={mode} onChange={setMode} />
+      }>
         <div className="form-grid">
           <label>股票代码
             <input value={sym} placeholder="600519 / sh000001"
               onChange={(e) => setSym(e.target.value)} />
           </label>
-          <label>策略
-            <select value={key} onChange={(e) => choose(e.target.value)}>
-              {meta.map((m) => <option key={m.key} value={m.key}>{m.name}</option>)}
-            </select>
-          </label>
+          {mode === "single" ? (
+            <label>策略
+              <select value={key} onChange={(e) => choose(e.target.value)}>
+                {meta.map((m) => <option key={m.key} value={m.key}>{m.name}</option>)}
+              </select>
+            </label>
+          ) : null}
           <label>初始资金 元
             <input value={cash} onChange={(e) => setCash(e.target.value)} />
           </label>
@@ -139,7 +198,7 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
           </label>
         </div>
 
-        {current && Object.keys(params).length ? (
+        {mode === "single" && current && Object.keys(params).length ? (
           <div className="param-row">
             <span className="muted tiny">策略参数：</span>
             {Object.entries(params).map(([k, v]) => (
@@ -154,23 +213,137 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
           </div>
         ) : null}
 
-        {current ? <div className="note-bar">{current.desc}</div> : null}
+        {mode === "batch" ? (
+          <div className="param-row">
+            <span className="muted tiny">参与对比：</span>
+            {meta.map((m) => {
+              const on = picked.includes(m.key);
+              return (
+                <button key={m.key} className={`pick-chip ${on ? "on" : ""}`}
+                  onClick={() => setPicked((p) => on
+                    ? p.filter((x) => x !== m.key) : [...p, m.key])}>
+                  {m.name}
+                </button>
+              );
+            })}
+          </div>
+        ) : current ? <div className="note-bar">{current.desc}</div> : null}
 
         <div className="form-actions">
-          <button className="btn" onClick={run} disabled={busy || !sym.trim()}>
-            {busy ? "回测中…" : "运行回测"}
+          <button className="btn"
+            onClick={mode === "batch" ? runBatch : run}
+            disabled={busy || !sym.trim() || (mode === "batch" && !picked.length)}>
+            {busy ? "回测中…" : mode === "batch" ? `跑 ${picked.length} 个策略` : "运行回测"}
           </button>
           <span className="muted tiny">
             信号在收盘产生、次日开盘成交；涨跌停封板不成交；T+1；
             佣金万 2.5（最低 5 元）+ 印花税万 5（卖出）+ 过户费十万分之一
+            {mode === "batch" ? "；各策略参数取默认值" : ""}
           </span>
         </div>
-        <ErrorBox error={err} onRetry={run} />
+        <ErrorBox error={mode === "batch" ? batchErr : err}
+          onRetry={mode === "batch" ? runBatch : run} />
       </Panel>
 
       {busy ? <Loading text="正在跑回测…" /> : null}
 
-      {res && st ? (
+      {mode === "batch" && batch ? (
+        <>
+          <div className="scan-summary">
+            <span>{batch.symbol} · {batch.strategies.length} 个策略</span>
+            <span className="muted">{batch.range.start} → {batch.range.end}</span>
+            <span className="muted">{batch.bars} 根 · 源 {batch.source ?? "—"}</span>
+            <span className="muted">样本外起点 {batch.split_date ?? "—"}</span>
+            <span className="muted">
+              基准（买入持有）{pct((batch.benchmark.buy_hold_return ?? 0) * 100)}
+            </span>
+          </div>
+
+          <Panel title="策略横向对比" dense
+            extra={<span className="muted tiny">按总收益降序 · 同一区间同一套成本</span>}>
+            <div className="scroll-x">
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th>策略</th><th>总收益</th><th>超额</th><th>最大回撤</th>
+                    <th>夏普</th><th>胜率</th><th>交易</th>
+                    <th>样本外收益</th><th>样本外夏普</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {batch.strategies.map((r) => {
+                    const s = r.stats;
+                    const o = r.oos_stats;
+                    const tone = (v: number | null | undefined) =>
+                      v === null || v === undefined ? "" : v > 0 ? "up" : v < 0 ? "down" : "";
+                    return (
+                      <tr key={r.strategy}>
+                        <td style={{ textAlign: "left" }}>
+                          <div className="cell-name">{r.strategy_name}</div>
+                          {r.error
+                            ? <span className="signal-err">{r.error}</span>
+                            : null}
+                        </td>
+                        {r.error ? (
+                          <td colSpan={8} className="muted tiny">未能完成</td>
+                        ) : (
+                          <>
+                            <td className={`num ${tone(s?.total_return)}`}>
+                              {pct((s?.total_return ?? 0) * 100)}
+                            </td>
+                            <td className={`num ${tone(s?.excess_return)}`}>
+                              {pct((s?.excess_return ?? 0) * 100)}
+                            </td>
+                            <td className="num down">{pct((s?.max_drawdown ?? 0) * 100)}</td>
+                            <td className="num">{fmt(s?.sharpe)}</td>
+                            <td className="num">{ratio(s?.win_rate, 1)}</td>
+                            <td className="num">{s?.trade_count ?? "—"}</td>
+                            <td className={`num ${tone(o?.total_return)}`}>
+                              {o ? pct((o.total_return ?? 0) * 100) : "—"}
+                            </td>
+                            <td className="num">{o ? fmt(o.sharpe) : "—"}</td>
+                          </>
+                        )}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </Panel>
+
+          <Panel title="权益曲线（起点归一为 1）">
+            <MultiLineChart
+              height={320}
+              fmtY={(v) => v.toFixed(2)}
+              baseline={1}
+              series={batch.strategies
+                .filter((r) => r.equity.length > 1 && r.equity[0].equity > 0)
+                .map((r, i) => ({
+                  name: r.strategy_name,
+                  color: LINE_COLORS[i % LINE_COLORS.length],
+                  points: r.equity.map((p) => ({
+                    date: p.date, value: p.equity / r.equity[0].equity,
+                  })),
+                }))}
+            />
+          </Panel>
+
+          {batch.strategies.some((r) => r.warnings.length) ? (
+            <div className="warn-bar">
+              {batch.strategies
+                .filter((r) => r.warnings.length)
+                .map((r) => (
+                  <div key={r.strategy}>
+                    · {r.strategy_name}：{r.warnings.join("；")}
+                  </div>
+                ))}
+            </div>
+          ) : null}
+        </>
+      ) : null}
+
+      {mode === "single" && res && st ? (
         <>
           <div className="scan-summary">
             <span>{res.strategy_name} · {res.symbol}</span>
@@ -251,7 +424,7 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
                 没有任何成交。常见原因有两个：
                 ① 初始资金买不起一手（一手 = 100 股，1500 元的股票一手要 15 万）；
                 ② 该策略在这段区间确实没给信号（趋势策略在震荡市就是这样）。
-                若是原因①，后端会在上方警告里写明"一手约需多少钱"。
+                第一种情况下，上方警告会给出这只票一手的具体金额。
               </Empty>
             ) : (
               <div className="scroll-y">
@@ -296,11 +469,74 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
         </>
       ) : null}
 
-      {!res && !busy ? (
+      {mode === "single" && !res && !busy ? (
         <Empty>
           选好股票与策略后点「运行回测」。
           报告同时给全样本与样本外成绩，并与买入持有做对照 —— 只给一条好看曲线的回测没有意义。
         </Empty>
+      ) : null}
+
+      {mode === "batch" && !batch && !busy && !batchErr ? (
+        <Empty>
+          勾选要对比的策略后点「跑 N 个策略」。
+          同一只票、同一区间、同一套成本与风控，差异只来自策略本身。
+        </Empty>
+      ) : null}
+
+      {runs.length ? (
+        <Panel title="回测历史" dense
+          extra={<span className="muted tiny">最近 {runs.length} 次 · 点参数可回填重跑</span>}>
+          <div className="scroll-y">
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>时间</th><th>标的</th><th>策略</th>
+                  <th>总收益</th><th>回撤</th><th>夏普</th><th>样本外</th><th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {runs.map((r) => (
+                  <tr key={r.id}>
+                    <td className="muted tiny">{r.created_at.slice(5, 16)}</td>
+                    <td className="num">{r.code}</td>
+                    <td style={{ textAlign: "left" }}>{r.strategy_name}</td>
+                    <td className={`num ${(r.stats?.total_return ?? 0) > 0 ? "up"
+                      : (r.stats?.total_return ?? 0) < 0 ? "down" : ""}`}>
+                      {r.stats?.total_return === null || r.stats?.total_return === undefined
+                        ? "—" : pct(r.stats.total_return * 100)}
+                    </td>
+                    <td className="num down">
+                      {r.stats?.max_drawdown === null || r.stats?.max_drawdown === undefined
+                        ? "—" : pct(r.stats.max_drawdown * 100)}
+                    </td>
+                    <td className="num">{fmt(r.stats?.sharpe)}</td>
+                    <td className={`num ${(r.oos_stats?.total_return ?? 0) > 0 ? "up"
+                      : (r.oos_stats?.total_return ?? 0) < 0 ? "down" : ""}`}>
+                      {r.oos_stats?.total_return === null || r.oos_stats?.total_return === undefined
+                        ? "—" : pct(r.oos_stats.total_return * 100)}
+                    </td>
+                    <td>
+                      <button className="link-btn" onClick={() => {
+                        setSym(r.code);
+                        if (meta.some((m) => m.key === r.strategy)) choose(r.strategy);
+                        setCash(String(r.config.initial_cash ?? 100000));
+                        setBars(String(r.stats?.days ?? 500));
+                        const sl = r.config.stop_loss_pct;
+                        const tp = r.config.take_profit_pct;
+                        const ts = r.config.trailing_stop_pct;
+                        setStopLoss(sl === null || sl === undefined ? "" : String(sl));
+                        setTakeProfit(tp === null || tp === undefined ? "" : String(tp));
+                        setTrailing(ts === null || ts === undefined ? "" : String(ts));
+                        if (Object.keys(r.params || {}).length) setParams({ ...r.params });
+                        setMode("single");
+                      }}>回填</button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Panel>
       ) : null}
     </div>
   );
