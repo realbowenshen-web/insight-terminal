@@ -292,6 +292,9 @@ def metrics_from_nav(points: list[dict]) -> dict:
 
 def otc_detail(code: str) -> dict:
     """场外基金详情。一次 pingzhongdata 拿全，避免多次往返。"""
+    cached = _cache_get(f"of{code}")
+    if cached is not None:
+        return cached
     js = fetch_profile_raw(code)
     name = extract_js_value(js, "fS_name")
     trend = extract_js_value(js, "Data_netWorthTrend") or []
@@ -359,7 +362,13 @@ def otc_detail(code: str) -> dict:
     hcats = holder.get("categories") or []
     hseries = {s.get("name"): s.get("data") for s in (holder.get("series") or [])}
 
-    return {
+    # 持仓权重需要单独走 F10 档案接口；取不到不影响其余字段
+    try:
+        hold = holdings_detail(code)
+    except SourceError:
+        hold = {"report_date": None, "stocks": [], "coverage": None, "bonds": []}
+
+    result = {
         "code": code, "key": f"{MARKET_OTC}{code}", "name": name,
         "kind": KIND_FUND_OTC, "market": MARKET_OTC,
         "nav": {"points": points[-1200:], "total": len(points),
@@ -383,6 +392,12 @@ def otc_detail(code: str) -> dict:
                    "internal": hseries.get("内部持有比例") or []},
         "stock_position": pos,
         "holdings": holdings,
+        "holdings_detail": hold,
+        "peer": _peer_rank(js),
+        "grand_total": _grand_total(js),
+        "buy_sell": _buy_sell(js),
+        "bond_codes": _bond_codes(js),
+        "dividends": _dividends(points),
         "fees": {
             "source_rate": _f(extract_js_value(js, "fund_sourceRate")),
             "current_rate": _f(extract_js_value(js, "fund_Rate")),
@@ -397,10 +412,15 @@ def otc_detail(code: str) -> dict:
             "1y": _pct(_f(extract_js_value(js, "syl_1n"))),
         },
     }
+    return _cache_put(f"of{code}", result)
 
 
 def exchange_detail(code: str, market: str) -> dict:
     """场内 ETF/LOF 详情：用日K + 同一套指标，形状向场外看齐。"""
+    ck = f"{market}{code}"
+    cached = _cache_get(ck)
+    if cached is not None:
+        return cached
     rows, src = sources.fetch_kline_daily(code, market, limit=1000)
     points = [{"date": r.date, "nav": r.close, "ret": None, "dividend": None}
               for r in rows if r.close is not None]
@@ -415,8 +435,8 @@ def exchange_detail(code: str, market: str) -> dict:
         quote = sources.fetch_quote(code, market)
     except SourceError:
         quote = None
-    return {
-        "code": code, "key": f"{market}{code}",
+    return _cache_put(ck, {
+        "code": code, "key": ck,
         "name": (quote or {}).get("name"),
         "kind": sources.classify_kind(code, market), "market": market,
         "nav": {"points": points[-1200:], "total": len(points),
@@ -424,7 +444,7 @@ def exchange_detail(code: str, market: str) -> dict:
         "metrics": metrics_from_nav(points),
         "quote": quote,
         "source": src,
-    }
+    })
 
 
 def fund_detail(key: str) -> dict:
@@ -546,3 +566,520 @@ def search_funds(q: str, limit: int = 20) -> list[dict]:
                                   "on_exchange": market != MARKET_OTC}))
     hits.sort(key=lambda x: (x[0], x[1]))
     return [h[2] for h in hits[:limit]]
+
+
+# --------------------------------------------------------------- 详情缓存
+#: 详情一次要拉 ~770KB 的 pingzhongdata，对比 5 只就是 3.8MB。
+#: 5 分钟缓存足以覆盖"来回切换视图"，又不至于让净值陈旧到误导。
+_DETAIL_TTL = 300.0
+_DETAIL_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def clear_cache() -> None:
+    _DETAIL_CACHE.clear()
+    _RANK_CACHE.clear()
+
+
+def _cache_get(k: str) -> dict | None:
+    hit = _DETAIL_CACHE.get(k)
+    if hit and time.time() - hit[0] < _DETAIL_TTL:
+        return hit[1]
+    return None
+
+
+def _cache_put(k: str, v: dict) -> dict:
+    _DETAIL_CACHE[k] = (time.time(), v)
+    return v
+
+
+# --------------------------------------------------------------- 同类排名 / 业绩对比
+
+
+def _ts_date(x: Any) -> str | None:
+    from datetime import datetime, timedelta, timezone
+
+    if x in (None, ""):
+        return None
+    try:
+        return (datetime.fromtimestamp(float(x) / 1000, tz=timezone.utc)
+                + timedelta(hours=8)).strftime("%Y-%m-%d")
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def _peer_rank(js: str) -> dict:
+    """同类排名：`Data_rateInSimilarType` = [{x, y=名次, sc=总数}]。
+
+    源方另一条 `Data_rateInSimilarPersent` 是"战胜同类的百分比"，
+    与 y/sc 互为补数（实测 y/sc=49/163 → 69.94%）。这里统一用名次，
+    因为"第 49 / 163"比"69.9 百分位"更不容易被读反。
+    """
+    raw = extract_js_value(js, "Data_rateInSimilarType") or []
+    pts = []
+    for it in raw if isinstance(raw, list) else []:
+        d = _ts_date(it.get("x"))
+        y, sc = it.get("y"), it.get("sc")
+        if d and y is not None and sc:
+            pts.append({"date": d, "rank": int(y), "total": int(sc)})
+    if not pts:
+        return {}
+    pts.sort(key=lambda p: p["date"])
+    last = pts[-1]
+    return {
+        "rank": last["rank"], "total": last["total"],
+        "percentile": round(1 - last["rank"] / last["total"], 4) if last["total"] else None,
+        "date": last["date"],
+        "series": pts[-500:],
+    }
+
+
+def _grand_total(js: str) -> list[dict]:
+    """业绩对比：本基金 / 同类平均 / 沪深300 的累计收益曲线（%）。"""
+    raw = extract_js_value(js, "Data_grandTotal") or []
+    out = []
+    for item in raw if isinstance(raw, list) else []:
+        pts = []
+        for row in item.get("data") or []:
+            if isinstance(row, list) and len(row) >= 2:
+                d = _ts_date(row[0])
+                if d and row[1] is not None:
+                    pts.append({"date": d, "value": round(float(row[1]) / 100, 6)})
+        if pts:
+            pts.sort(key=lambda p: p["date"])
+            out.append({"name": item.get("name") or "", "points": pts})
+    return out
+
+
+def _buy_sell(js: str) -> dict:
+    """申购赎回：季度份额变动。`期间申购`/`期间赎回`/`总份额`，单位亿份。"""
+    raw = extract_js_value(js, "Data_buySedemption") or {}
+    cats = raw.get("categories") or []
+    series = {s.get("name"): s.get("data") for s in (raw.get("series") or [])}
+    return {"categories": cats,
+            "purchase": series.get("期间申购") or [],
+            "redeem": series.get("期间赎回") or [],
+            "shares": series.get("总份额") or []}
+
+
+def _bond_codes(js: str) -> list[dict]:
+    raw = extract_js_value(js, "zqCodesNew")
+    out = []
+    if isinstance(raw, str):
+        for part in raw.split(","):
+            p = part.strip().split(".")
+            if len(p) == 2:
+                out.append({"code": p[1], "market": "sh" if p[0] == "1" else "sz"})
+    return out
+
+
+def _dividends(points: list[dict]) -> list[dict]:
+    """分红记录。
+
+    源方 `unitMoney` 只给「分红：每10份派现金元」，**金额是空的**（付费字段）。
+    这里用净值缺口反推每份派现：
+        分红 = 前一日单位净值 × (1 + 当日复权回报) − 当日单位净值
+    复权回报（`equityReturn`）含分红再投，两条序列的差就是被分掉的部分。
+    实测华夏成长 25 次分红反推出 0.030 / 0.050 / 0.100 / 0.500 这类整齐金额，
+    与公开的分红公告一致，说明口径成立。
+    反推值超过前一日净值 30% 的，是**份额折算**（如 2007-01-11 由 1.834 折到 0.979），
+    不是分红，单独标出来 —— 当成分红会算出 83% 的"股息率"。
+    """
+    out = []
+    for i in range(1, len(points)):
+        p, prev = points[i], points[i - 1]
+        if not p.get("dividend"):
+            continue
+        nav_p, nav_prev = p.get("nav"), prev.get("nav")
+        ret = p.get("ret")
+        if nav_p is None or not nav_prev or ret is None:
+            continue
+        div = nav_prev * (1 + ret) - nav_p
+        if abs(div) < 0.002:
+            continue
+        ratio = div / nav_prev
+        out.append({
+            "date": p["date"],
+            "per_share": round(div, 4),
+            "kind": "split" if ratio > 0.3 else "cash",
+            "ratio": round(ratio, 4),
+        })
+    return out[-40:]
+
+
+# --------------------------------------------------------------- 持仓明细（含权重）
+
+
+_JJCC_ROW = re.compile(
+    r"<tr><td>(\d+)</td><td><a[^>]*>(\d{6})</a></td><td class='tol'><a[^>]*>([^<]+)</a>"
+    r".*?<td class='tor'>([\d.]+)%</td><td class='tor'>([\d,.\-]+)</td>"
+    r"<td class='tor'>([\d,.\-]+)</td>",
+    re.S,
+)
+_REPORT_DATE = re.compile(r"截止至：<font[^>]*>(\d{4}-\d{2}-\d{2})</font>")
+
+
+def _num_cn(s: str) -> float | None:
+    t = (s or "").replace(",", "").strip()
+    if t in ("", "-", "--"):
+        return None
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
+def _f10_html(kind: str, code: str, extra: str = "") -> str:
+    """天天基金 F10 档案接口。返回的是 `var apidata={content:"<html>"}`，不是 JSON。"""
+    r = sources._http_get(
+        "https://fundf10.eastmoney.com/FundArchivesDatas.aspx",
+        {"type": kind, "code": code, **({"topline": "10"} if kind == "jjcc" else {}),
+         "year": "", "month": ""},
+        timeout=20,
+        headers={"Referer": f"https://fundf10.eastmoney.com/{extra or f'ccmx_{code}.html'}"},
+    )
+    if r.status_code != 200:
+        raise SourceError("eastmoney_f10", f"HTTP {r.status_code}")
+    text = r.text
+    if "apidata" not in text:
+        raise SourceError("eastmoney_f10", "响应无 apidata（疑似拦截）")
+    return text
+
+
+def holdings_detail(code: str) -> dict:
+    """前十大重仓股（含占净值比例）+ 债券持仓。
+
+    为什么必须补权重：`pingzhongdata` 只给持仓**代码**，不给比例 ——
+    界面只能显示一排名字，"重仓"和"试仓"看起来一模一样。
+    """
+    text = _f10_html("jjcc", code)
+    rows = []
+    for m in _JJCC_ROW.finditer(text):
+        rank = int(m.group(1))
+        # 接口一次会返回最近几个季度的明细，每个季度都从「序号 1」重新开始。
+        # 不截断就会把三个季度拼成 30 行，覆盖率算成 110%，看起来像持仓泄漏。
+        if rows and rank <= rows[-1]["rank"]:
+            break
+        rows.append({
+            "rank": rank, "code": m.group(2), "name": m.group(3),
+            "weight": round(float(m.group(4)) / 100, 6),
+            "shares": _num_cn(m.group(5)), "value": _num_cn(m.group(6)),
+        })
+    dm = _REPORT_DATE.search(text)
+    bonds = []
+    try:
+        ztext = _f10_html("zqcc", code, f"zqcc_{code}.html")
+        # 债券行的代码是裸 `<td>019827</td>`（不像股票那样包 `<a>`）
+        for m in re.finditer(
+            r"<tr><td>(\d+)</td><td>(\d{6})</td><td class='tol'>([^<]+)</td>"
+            r"<td class='tor'>([\d.]+)%</td>", ztext):
+            if bonds and int(m.group(1)) <= bonds[-1]["rank"]:
+                break
+            bonds.append({"rank": int(m.group(1)), "code": m.group(2),
+                          "name": m.group(3), "weight": round(float(m.group(4)) / 100, 6)})
+    except SourceError:
+        bonds = []
+    # 债券明细没有 topline 参数，源方会把该季度全部持仓都给出来；上屏只取前 10。
+    bonds = bonds[:10]
+    return {
+        "report_date": dm.group(1) if dm else None,
+        "stocks": rows,
+        "coverage": round(sum(r["weight"] for r in rows), 6) if rows else None,
+        "bonds": bonds,
+        "source": "eastmoney_f10",
+    }
+
+
+# --------------------------------------------------------------- 4433 筛选
+
+
+#: 排行接口支持的排序键。注意 **字段位置固定**：按 5 年排序只会改变顺序，
+#: 返回的 25 个字段里并没有"近5年收益"。所以名次来自**排序后的位置**，
+#: 不是从数值算出来的 —— 这点不做错，4433 的 5 年那一档才成立。
+_HORIZON = [("1nzf", "1y", 0.25), ("2nzf", "2y", 0.25), ("3nzf", "3y", 0.25),
+            ("5nzf", "5y", 0.25), ("6yzf", "6m", 1 / 3), ("3yzf", "3m", 1 / 3)]
+
+_RANK_CACHE: dict[str, tuple[float, dict]] = {}
+_RANK_TTL = 600.0
+
+
+def _rank_map(fund_type: str, sc: str) -> dict[str, int]:
+    """某区间下的**完整**名次表（code → 名次），翻页取全。"""
+    out: dict[str, int] = {}
+    page, size = 1, 5000
+    while True:
+        rows = fetch_rank(fund_type, sc, "desc", page, size)
+        if not rows:
+            break
+        for r in rows:
+            out.setdefault(r["code"], len(out) + 1)
+        if len(rows) < size:
+            break
+        page += 1
+        if page > 4:
+            break
+    return out
+
+
+def screen_4433(fund_type: str = "gp", limit: int = 60) -> dict:
+    """4433 法则：近 1/2/3/5 年同类前 1/4，近 6/3 月前 1/3。
+
+    名次是**同类基金内的名次**（同 `ft` 分类），不是全市场。跨类型比较无意义：
+    债券型基金的"近一年前 1/4"和股票型的不是同一个池子。
+    """
+    key = f"{fund_type}:4433"
+    hit = _RANK_CACHE.get(key)
+    if hit and time.time() - hit[0] < _RANK_TTL:
+        return hit[1]
+
+    maps: dict[str, dict[str, int]] = {}
+    totals: dict[str, int] = {}
+    for sc, label, _ in _HORIZON:
+        m = _rank_map(fund_type, sc)
+        if not m:
+            raise SourceError("eastmoney_fund", f"{label} 名次表为空")
+        maps[label] = m
+        totals[label] = len(m)
+
+    base = fetch_rank(fund_type, "1nzf", "desc", 1, 5000)
+    by_code = {r["code"]: r for r in base}
+    passed = []
+    for code, r in by_code.items():
+        ok = True
+        detail = {}
+        for sc, label, q in _HORIZON:
+            rank = maps[label].get(code)
+            total = totals[label]
+            if rank is None or not total:
+                ok = False
+                break
+            detail[label] = {"rank": rank, "total": total,
+                             "pct": round(rank / total, 4),
+                             "pass": rank / total <= q}
+            if not detail[label]["pass"]:
+                ok = False
+        if ok:
+            passed.append({**r, "ranks": detail})
+    # 按近一年收益**降序**：筛选结果的第一行应当是最好的那只。
+    # 不能写成 `x.get("ret_1y") or -9` —— 收益恰好为 0 是合法值，会被 `or`
+    # 当成缺失去排到末尾；也不能漏 `reverse=True`，否则最差的排最前。
+    passed.sort(key=lambda x: (x["ret_1y"] if x.get("ret_1y") is not None else -9.0),
+                reverse=True)
+
+    # 各档命中数：用来解释"为什么只剩这么少"，而不是让用户以为筛坏了
+    funnel = {}
+    for _, label, q in _HORIZON:
+        total = max(totals[label], 1)
+        funnel[label] = sum(
+            1 for code in by_code
+            if maps[label].get(code, 10 ** 9) / total <= q
+        )
+    out = {"rule": "4433", "fund_type": fund_type,
+           "universe": len(by_code), "matched": len(passed),
+           "rows": passed[:limit], "funnel": funnel,
+           "note": "近1/2/3/5年同类前 1/4；近6/3月前 1/3"}
+    _RANK_CACHE[key] = (time.time(), out)
+    return out
+
+
+# --------------------------------------------------------------- 多基金对比
+
+
+def compare_funds(keys: list[str]) -> dict:
+    """最多 5 只基金并排：归一净值 + 指标 + 同类排名。"""
+    from . import analytics as _ana
+
+    if not keys:
+        raise SourceError("funds", "没有选择基金")
+    if len(keys) > 5:
+        raise SourceError("funds", "一次最多对比 5 只")
+    items, errors = [], []
+    raw: dict[str, list[tuple[str, float]]] = {}
+    for k in keys:
+        try:
+            cached = _cache_get(k)
+            d = cached if cached is not None else fund_detail(k)
+        except SourceError as e:
+            errors.append(f"{k}: {e}")
+            continue
+        pts = [(p["date"], p["adj"] if p.get("adj") is not None else p["nav"])
+               for p in d["nav"]["points"]]
+        pts = [(dt, v) for dt, v in pts if v]
+        if len(pts) < 2:
+            errors.append(f"{k}: 净值点不足")
+            continue
+        raw[k] = pts
+        items.append({
+            "key": k, "name": d.get("name"), "kind": d.get("kind"),
+            "market": d.get("market"), "metrics": d.get("metrics"),
+            "peer": d.get("peer"), "start": pts[0][0], "end": pts[-1][0],
+        })
+
+    # 统一到**共同交易日**：各基金成立日不同，不裁剪就会拿"我 10 年、你 1 年"
+    # 两条曲线比"同期收益"，谁短谁的收益被摊薄。
+    if items and len(raw) == len(items):
+        common = set.intersection(*[set(dt for dt, _ in v) for v in raw.values()])
+        days = sorted(common)
+        if len(days) >= 2:
+            for it in items:
+                m = dict(raw[it["key"]])
+                vals = [m[dt] for dt in days]
+                b = vals[0]
+                rets = _ana.returns_from_levels(vals)
+                it["nav"] = [{"date": dt, "value": round(v / b, 6)}
+                             for dt, v in zip(days, vals)]
+                it["window"] = {"start": days[0], "end": days[-1],
+                                "return": round(vals[-1] / b - 1, 6),
+                                "max_drawdown": ind.max_drawdown(vals),
+                                "volatility": ind.volatility(rets),
+                                "sharpe": ind.sharpe(rets, 0.02)}
+        else:
+            errors.append("所选基金的共同交易日不足 2 天，无法对齐")
+    return {"items": items, "errors": errors,
+            "window": ({"start": items[0]["window"]["start"],
+                        "end": items[0]["window"]["end"]}
+                       if items and items[0].get("window") else None)}
+
+
+# --------------------------------------------------------------- 定投回测
+
+
+def _xirr(flows: list[tuple[str, float]]) -> float | None:
+    """内部收益率（年化）。二分法，不依赖 numpy。"""
+    from datetime import datetime
+
+    if len(flows) < 2:
+        return None
+    t0 = datetime.strptime(flows[0][0], "%Y-%m-%d")
+    pts = [((datetime.strptime(d, "%Y-%m-%d") - t0).days / 365.0, v) for d, v in flows]
+    if not any(v > 0 for _, v in pts) or not any(v < 0 for _, v in pts):
+        return None
+
+    def npv(r: float) -> float:
+        return sum(v / (1 + r) ** t for t, v in pts)
+
+    lo, hi = -0.9999, 10.0
+    a, b = npv(lo), npv(hi)
+    if a * b > 0:
+        return None
+    for _ in range(200):
+        mid = (lo + hi) / 2
+        m = npv(mid)
+        if abs(m) < 1e-9:
+            return mid
+        if a * m <= 0:
+            hi = mid
+        else:
+            lo, a = mid, m
+    return (lo + hi) / 2
+
+
+def dca_backtest(key: str, start: str, end: str, amount: float = 1000.0,
+                 freq: str = "monthly", mode: str = "fixed",
+                 take_profit: float | None = None,
+                 add_on_drop: float | None = None,
+                 add_amount: float | None = None) -> dict:
+    """基金定投回测。
+
+    口径：
+    - 一律用**复权净值**（分红再投），否则分红会被当成亏损。
+    - 买入价 = 当日净值（场外基金没有盘中价，不存在"收盘价成交"的歧义）。
+    - 不做申赎费扣除 —— 费率随渠道/持有期变化，硬编码一个数字比不写更误导。
+    - `take_profit` 触发时**全部赎回并转为现金**，之后不再买入（不自动重启）。
+    - 年化用 IRR（资金加权），不是"总收益 / 年数" —— 定投是分批投入，
+      简单年化会系统性高估。
+    """
+    d = fund_detail(key)
+    pts = [p for p in d["nav"]["points"] if p["date"] >= start and p["date"] <= end]
+    pts = [p for p in pts if (p.get("adj") if p.get("adj") is not None else p.get("nav"))]
+    if len(pts) < 5:
+        raise SourceError("funds", "区间内净值点不足 5 个")
+    px = [(p["date"], p["adj"] if p.get("adj") is not None else p["nav"]) for p in pts]
+
+    if freq == "monthly":
+        buys = set()
+        seen = set()
+        for dt, _ in px:
+            ym = dt[:7]
+            if ym not in seen:
+                seen.add(ym)
+                buys.add(dt)
+    elif freq == "weekly":
+        buys = {dt for i, (dt, _) in enumerate(px) if i % 5 == 0}
+    else:
+        buys = {dt for dt, _ in px}
+
+    shares = 0.0
+    holding_cost = 0.0     # **当前持仓**的成本，止盈按它算，不是按历史总投入
+    cash = 0.0             # 止盈后闲置的现金（不自动再投）
+    invested = 0.0         # 累计投入（外部现金流）
+    trades = 0
+    last_buy_px = None
+    records = []
+    flows: list[tuple[str, float]] = []
+    curve = []
+    scheduled = 0
+
+    for dt, p in px:
+        if dt in buys:
+            scheduled += 1
+            buy = amount
+            if mode == "value_avg":
+                # 目标市值 = 期数 × 每期金额；差多少补多少（多则不再买）
+                target = amount * scheduled
+                buy = max(0.0, target - (shares * p + cash))
+            if buy > 0:
+                shares += buy / p
+                holding_cost += buy
+                invested += buy
+                trades += 1
+                last_buy_px = p
+                flows.append((dt, -buy))
+                records.append({"date": dt, "action": "buy", "price": round(p, 4),
+                                "amount": round(buy, 2)})
+        if add_on_drop and last_buy_px and p <= last_buy_px * (1 - add_on_drop):
+            extra = add_amount or amount
+            shares += extra / p
+            holding_cost += extra
+            invested += extra
+            trades += 1
+            last_buy_px = p
+            flows.append((dt, -extra))
+            records.append({"date": dt, "action": "add", "price": round(p, 4),
+                            "amount": round(extra, 2)})
+        # 止盈看**这一轮持仓**的收益率。若按"累计投入"算，卖出后现金还留在账上，
+        # 下个月一买就又超过阈值，于是变成每月卖一次（实测 37 次，年化算出 44%）。
+        if (take_profit and holding_cost > 0
+                and shares * p / holding_cost - 1 >= take_profit):
+            proceeds = shares * p
+            cash += proceeds
+            records.append({"date": dt, "action": "sell", "price": round(p, 4),
+                            "amount": round(proceeds, 2),
+                            "ret": round(shares * p / holding_cost - 1, 4)})
+            shares = 0.0
+            holding_cost = 0.0
+        curve.append({"date": dt, "value": round(shares * p + cash, 2),
+                      "cost": round(invested, 2)})
+
+    last_px = px[-1][1]
+    final_value = shares * last_px + cash
+    flows.append((px[-1][0], final_value))
+    pnl = final_value - invested
+    irr = _xirr(flows)
+    values = [c["value"] for c in curve]
+    return {
+        "key": key, "name": d.get("name"),
+        "window": {"start": px[0][0], "end": px[-1][0], "points": len(px)},
+        "params": {"amount": amount, "freq": freq, "mode": mode,
+                   "take_profit": take_profit, "add_on_drop": add_on_drop,
+                   "add_amount": add_amount},
+        "invested": round(invested, 2),
+        "value": round(final_value, 2),
+        "pnl": round(pnl, 2),
+        "pnl_pct": round(pnl / invested, 6) if invested else None,
+        "irr": None if irr is None else round(irr, 6),
+        "max_drawdown": ind.max_drawdown(values),
+        "trades": trades,
+        "records": records[-80:],
+        "curve": curve[-900:],
+        "basis": "adj",
+    }

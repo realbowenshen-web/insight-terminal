@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 from . import flow
 from . import funds
 from . import indicators as ind
-from . import portfolio, valuation
+from . import portfolio, regime, valuation
 from . import sources, timing
 from .backtest import BacktestConfig, Bar, Backtester, CostModel, RiskConfig
 from .db import connect, db_path, migrate
@@ -44,7 +44,7 @@ def _type_label(kind: str | None) -> str:
     return _TYPE_LABEL.get(kind or "", kind or "未知")
 
 
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 BJ = timezone(timedelta(hours=8))
 
 app = FastAPI(title="InsightTerminal", version=VERSION)
@@ -1153,3 +1153,92 @@ def _fund_or_quote_name(code: str, market: str, kind: str) -> str | None:
         return rows[0]["name"] if rows and rows[0]["code"] == code else None
     meta = sources.fetch_meta_batch([(code, market)])
     return (meta.get(f"{market}{code}") or {}).get("name")
+
+
+# ============================ 市场位置 ============================
+#
+# 与「择时」（timing.py，看单只标的的均线/MACD）分工不同：
+# 这里回答的是"整个市场现在处在什么位置、历史上的同类位置之后发生了什么"，
+# 输出的是分位与胜率，不是买卖信号。
+
+@app.get("/api/regime/position")
+def regime_position():
+    """市场位置：底部灯 + 股债性价比 + 风格轮动。"""
+    try:
+        out = regime.position()
+    except regime.RegimeError as e:
+        raise HTTPException(502, str(e)) from None
+    out["as_of"] = _now_bj()[:10]
+    return out
+
+
+@app.get("/api/regime/lights")
+def regime_lights():
+    """只看六盏底部件。单灯失败不影响其余灯。"""
+    try:
+        return regime.bottom_lights()
+    except regime.RegimeError as e:
+        raise HTTPException(502, str(e)) from None
+
+
+# ============================ 基金筛选与组合 ============================
+
+class FundCompareReq(BaseModel):
+    keys: list[str] = Field(..., min_length=1, max_length=5)
+
+
+class DcaReq(BaseModel):
+    key: str
+    start: str
+    end: str
+    amount: float = Field(1000.0, gt=0)
+    freq: str = Field("monthly", pattern="^(monthly|weekly|daily)$")
+    mode: str = Field("fixed", pattern="^(fixed|value_avg)$")
+    take_profit: float | None = Field(None, gt=0, lt=5)
+    add_on_drop: float | None = Field(None, gt=0, lt=0.5)
+    add_amount: float | None = Field(None, gt=0)
+
+
+@app.get("/api/funds/screen4433")
+def funds_screen4433(
+    fund_type: str = Query("gp", pattern="^(gp|hh|zq|zs|qdii|lof|etf)$"),
+    limit: int = Query(60, ge=1, le=200),
+):
+    """4433 法则筛选（同类内名次，不跨类型比较）。"""
+    try:
+        out = funds.screen_4433(fund_type, limit)
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+    out["as_of"] = _now_bj()
+    return out
+
+
+@app.post("/api/funds/compare")
+def funds_compare(req: FundCompareReq):
+    """多只基金并排：共同交易日对齐后的归一净值 + 指标 + 同类排名。"""
+    try:
+        return funds.compare_funds(req.keys)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+
+
+@app.post("/api/fund/dca")
+def fund_dca(req: DcaReq):
+    """定投回测。年化用 IRR（资金加权）。"""
+    try:
+        return funds.dca_backtest(
+            req.key, req.start, req.end, req.amount, req.freq, req.mode,
+            req.take_profit, req.add_on_drop, req.add_amount)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+
+
+@app.post("/api/funds/cache/clear")
+def funds_cache_clear():
+    """清空基金详情缓存（换了数据口径或怀疑脏数据时用）。"""
+    funds.clear_cache()
+    return {"ok": True}

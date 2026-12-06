@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  api, type FundDetail, type RankRow,
+  api, type CompareResult, type DcaResult, type FundDetail, type RankRow,
+  type Screen4433,
 } from "../api";
-import { LineChart } from "../components/Charts";
+import { LineChart, MultiLineChart } from "../components/Charts";
 import {
   AddPosition, Badge, Chg, Empty, ErrorBox, Loading, Panel, Segmented, Stat,
 } from "../components/ui";
@@ -34,15 +35,21 @@ const KIND_LABEL: Record<string, string> = {
   lof: "场内 LOF",
 };
 
+const HORIZONS: { k: string; label: string }[] = [
+  { k: "1y", label: "近1年" }, { k: "2y", label: "近2年" },
+  { k: "3y", label: "近3年" }, { k: "5y", label: "近5年" },
+  { k: "6m", label: "近6月" }, { k: "3m", label: "近3月" },
+];
+
 /** 分位条：0~100% 的绝对刻度 + 指针。 */
 function PercentileBar({ v }: { v: number | null }) {
-  if (v === null) return <div className="muted tiny">分位数据不足</div>;
+  if (v === null) return <div className="muted tiny">—</div>;
   return (
     <>
       <div className="pct-track">
         <div className="pct-pin" style={{ left: `${Math.max(0, Math.min(100, v * 100))}%` }} />
       </div>
-      <div className="pct-scale"><span>低估</span><span>中性</span><span>高估</span></div>
+      <div className="pct-scale"><span>靠前</span><span>中位</span><span>靠后</span></div>
     </>
   );
 }
@@ -71,6 +78,451 @@ function PeriodGrid({ period }: { period?: Record<string, number | null> }) {
   );
 }
 
+function rate(v: number | null): string {
+  return v === null ? "—" : pctPlain(v);
+}
+
+// ------------------------------------------------------------ 排行
+
+function RankPanel({
+  onPickFund, onAddCompare, compareKeys,
+}: {
+  onPickFund: (key: string) => void;
+  onAddCompare: (key: string) => void;
+  compareKeys: string[];
+}) {
+  const [type, setType] = useState("all");
+  const [sort, setSort] = useState("1nzf");
+  const [rows, setRows] = useState<RankRow[] | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setErr(null);
+    try {
+      const d = await api.fundRank(type, sort, "desc", 1, 40);
+      setRows(d.rows);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+      setRows([]);
+    }
+  }, [type, sort]);
+
+  useEffect(() => { void load(); }, [load]);
+
+  return (
+    <Panel
+      title="基金排行"
+      extra={
+        <div className="row gap8">
+          <Segmented options={TYPES} value={type} onChange={setType} />
+          <select className="minput" style={{ width: 96 }} value={sort}
+            onChange={(e) => setSort(e.target.value)}>
+            {SORTS.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
+          </select>
+        </div>
+      }
+      dense
+    >
+      {err ? <div style={{ padding: 12 }}><ErrorBox error={err} onRetry={load} /></div> : null}
+      {rows === null ? <div style={{ padding: 12 }}><Loading text="正在取基金排行…" /></div>
+        : rows.length === 0 ? <Empty>该分类下没有取到数据</Empty> : (
+          <div className="scroll-y" style={{ maxHeight: 460 }}>
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>基金</th><th>单位净值</th><th>近1周</th><th>近1月</th>
+                  <th>近3月</th><th>近1年</th><th>近3年</th><th>费率</th>
+                  <th>规模(亿)</th><th>评分</th><th />
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => {
+                  const k = `of${r.code}`;
+                  const picked = compareKeys.includes(k);
+                  return (
+                    <tr key={r.code} className="clickable" onClick={() => onPickFund(k)}>
+                      <td>
+                        <div className="cell-name">{r.name}</div>
+                        <div className="cell-code">{r.code} · {r.established ?? "—"} 成立</div>
+                      </td>
+                      <td className="num">{fmt(r.nav, 4)}</td>
+                      <td><Chg value={r.ret_1w === null ? null : r.ret_1w * 100} /></td>
+                      <td><Chg value={r.ret_1m === null ? null : r.ret_1m * 100} /></td>
+                      <td><Chg value={r.ret_3m === null ? null : r.ret_3m * 100} /></td>
+                      <td><Chg value={r.ret_1y === null ? null : r.ret_1y * 100} /></td>
+                      <td><Chg value={r.ret_3y === null ? null : r.ret_3y * 100} /></td>
+                      <td className="num muted">{rate(r.fee_current)}</td>
+                      <td className="num muted">{fmt(r.scale)}</td>
+                      <td className="num muted">{fmt(r.score, 1)}</td>
+                      <td>
+                        <button className={`pick-chip ${picked ? "on" : ""}`}
+                          disabled={picked || compareKeys.length >= 5}
+                          onClick={(e) => { e.stopPropagation(); onAddCompare(k); }}
+                          title="加入对比">
+                          {picked ? "已选" : "对比"}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+    </Panel>
+  );
+}
+
+// ------------------------------------------------------------ 4433
+
+function ScreenPanel({ onPickFund }: { onPickFund: (key: string) => void }) {
+  const [type, setType] = useState("gp");
+  const [data, setData] = useState<Screen4433 | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    setBusy(true);
+    setErr(null);
+    try {
+      setData(await api.screen4433(type, 60));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+      setData(null);
+    } finally {
+      setBusy(false);
+    }
+  }, [type]);
+
+  useEffect(() => { void load(); }, [load]);
+
+  return (
+    <Panel
+      title="4433 筛选"
+      extra={
+        <div className="row gap8">
+          <Segmented options={TYPES.filter((t) => t.value !== "all")} value={type}
+            onChange={setType} />
+          {data ? (
+            <Badge tone="info">{data.matched} / {data.universe} 只</Badge>
+          ) : null}
+        </div>
+      }
+      dense
+    >
+      {err ? <div style={{ padding: 12 }}><ErrorBox error={err} onRetry={load} /></div> : null}
+      {busy && !data ? <div style={{ padding: 12 }}><Loading text="正在按 4433 法则筛全市场…" /></div>
+        : !data ? null
+          : data.rows.length === 0 ? <Empty>没有同时满足 4 个档位的基金</Empty> : (
+            <>
+              <div className="scroll-y" style={{ maxHeight: 460 }}>
+                <table className="tbl">
+                  <thead>
+                    <tr>
+                      <th>基金</th>
+                      {HORIZONS.map((h) => <th key={h.k}>{h.label}名次</th>)}
+                      <th>近1年</th><th>规模(亿)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.rows.map((r) => (
+                      <tr key={r.code} className="clickable"
+                        onClick={() => onPickFund(`of${r.code}`)}>
+                        <td>
+                          <div className="cell-name">{r.name}</div>
+                          <div className="cell-code">{r.code}</div>
+                        </td>
+                        {HORIZONS.map((h) => {
+                          const d = r.ranks[h.k];
+                          return (
+                            <td key={h.k} className="num muted">
+                              {d ? `${d.rank}/${d.total}` : "—"}
+                              {d ? <span className="tiny" style={{ marginLeft: 4 }}>
+                                {pctPlain(d.pct * 100, 0)}
+                              </span> : null}
+                            </td>
+                          );
+                        })}
+                        <td><Chg value={r.ret_1y === null ? null : r.ret_1y * 100} /></td>
+                        <td className="num muted">{fmt(r.scale)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="panel-body" style={{ paddingTop: 8 }}>
+                <div className="tiny muted">
+                  各档命中：{HORIZONS.map((h) => `${h.label} ${data.funnel[h.k] ?? 0} 只`).join(" · ")}
+                </div>
+                <div className="tiny muted">{data.note}　名次为同类型基金内排名。</div>
+              </div>
+            </>
+          )}
+    </Panel>
+  );
+}
+
+// ------------------------------------------------------------ 对比
+
+function ComparePanel({
+  keys, onRemove, onNeedPick,
+}: {
+  keys: string[];
+  onRemove: (k: string) => void;
+  onNeedPick: () => void;
+}) {
+  const [data, setData] = useState<CompareResult | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (keys.length < 2) { setData(null); return; }
+    let alive = true;
+    setBusy(true);
+    setErr(null);
+    api.compareFunds(keys)
+      .then((d) => { if (alive) setData(d); })
+      .catch((e) => {
+        if (!alive) return;
+        setErr(e instanceof Error ? e.message : String(e));
+        setData(null);
+      })
+      .finally(() => { if (alive) setBusy(false); });
+    return () => { alive = false; };
+  }, [keys]);
+
+  const colors = ["var(--accent)", "var(--ma60)", "#e0a33a", "#22b57f", "#c084fc"];
+
+  return (
+    <Panel
+      title="多基金对比"
+      extra={<span className="muted tiny">最多 5 只 · 共同区间归一</span>}
+      dense
+    >
+      <div className="panel-body">
+        <div className="pick-list">
+          {keys.length === 0 ? (
+            <span className="muted tiny">还没有选择基金</span>
+          ) : keys.map((k) => (
+            <button key={k} className="pick-chip on" onClick={() => onRemove(k)}>
+              {k} ×
+            </button>
+          ))}
+          <button className="pick-chip" onClick={onNeedPick}>从排行里选</button>
+        </div>
+        {keys.length < 2 ? (
+          <div className="muted tiny mt8">至少选 2 只才能对比。</div>
+        ) : null}
+        {err ? <div className="mt12"><ErrorBox error={err} /></div> : null}
+        {busy ? <div className="mt12"><Loading text="正在对齐净值区间…" /></div> : null}
+        {data?.errors?.length ? (
+          <div className="warn-bar mt12">{data.errors.join("；")}</div>
+        ) : null}
+      </div>
+
+      {data && data.items.length >= 2 && data.items[0].nav ? (
+        <>
+          <div className="panel-body">
+            <MultiLineChart
+              series={data.items.map((it, i) => ({
+                name: it.name ?? it.key,
+                color: colors[i % colors.length],
+                points: (it.nav ?? []).map((p) => ({ date: p.date, value: p.value })),
+              }))}
+              baseline={1}
+              height={260}
+              fmtY={(v) => v.toFixed(2)}
+            />
+            {data.window ? (
+              <div className="tiny muted mt8">
+                共同区间 {data.window.start} ~ {data.window.end}，起点归一为 1.00
+              </div>
+            ) : null}
+          </div>
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>基金</th><th>区间收益</th><th>最大回撤</th>
+                <th>年化波动</th><th>夏普</th><th>同类名次</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.items.map((it) => (
+                <tr key={it.key}>
+                  <td>
+                    <div className="cell-name">{it.name ?? it.key}</div>
+                    <div className="cell-code">{it.key}</div>
+                  </td>
+                  <td><Chg value={it.window ? it.window.return * 100 : null} /></td>
+                  <td><Chg value={it.window?.max_drawdown === null || it.window?.max_drawdown === undefined
+                    ? null : it.window.max_drawdown * 100} /></td>
+                  <td className="num muted">{it.window?.volatility === null || it.window?.volatility === undefined
+                    ? "—" : pctPlain(it.window.volatility * 100)}</td>
+                  <td className="num muted">{fmt(it.window?.sharpe)}</td>
+                  <td className="num muted">
+                    {it.peer?.rank ? `${it.peer.rank}/${it.peer.total}` : "—"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      ) : null}
+    </Panel>
+  );
+}
+
+// ------------------------------------------------------------ 定投
+
+function DcaPanel({ fundKey }: { fundKey: string | null }) {
+  const today = new Date().toISOString().slice(0, 10);
+  const defaultStart = new Date(Date.now() - 5 * 365 * 864e5).toISOString().slice(0, 10);
+  const [key, setKey] = useState(fundKey ?? "");
+  const [start, setStart] = useState(defaultStart);
+  const [end, setEnd] = useState(today);
+  const [amount, setAmount] = useState("1000");
+  const [freq, setFreq] = useState<"monthly" | "weekly">("monthly");
+  const [mode, setMode] = useState<"fixed" | "value_avg">("fixed");
+  const [tp, setTp] = useState("");
+  const [drop, setDrop] = useState("");
+  const [data, setData] = useState<DcaResult | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => { if (fundKey) setKey(fundKey); }, [fundKey]);
+
+  const run = useCallback(async () => {
+    if (!key.trim()) { setErr("请先填写基金代码"); return; }
+    setBusy(true);
+    setErr(null);
+    try {
+      const k = key.includes("of") || /^(sh|sz)/.test(key) ? key : `of${key.trim()}`;
+      setData(await api.dca({
+        key: k, start, end,
+        amount: Number(amount) || 1000,
+        freq, mode,
+        take_profit: tp ? Number(tp) / 100 : null,
+        add_on_drop: drop ? Number(drop) / 100 : null,
+      }));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+      setData(null);
+    } finally {
+      setBusy(false);
+    }
+  }, [key, start, end, amount, freq, mode, tp, drop]);
+
+  const curve = useMemo(() => {
+    if (!data) return { value: [], cost: [] };
+    return {
+      value: data.curve.map((c) => ({ date: c.date, value: c.value })),
+      cost: data.curve.map((c) => ({ date: c.date, value: c.cost })),
+    };
+  }, [data]);
+
+  return (
+    <Panel title="定投回测" extra={<span className="muted tiny">按复权净值成交，不计申赎费</span>}>
+      <div className="form-row">
+        <div className="form-field">
+          <label>基金代码</label>
+          <input className="minput" style={{ width: 120 }} value={key}
+            placeholder="of000001" onChange={(e) => setKey(e.target.value)} />
+        </div>
+        <div className="form-field">
+          <label>开始</label>
+          <input className="minput" style={{ width: 118 }} value={start}
+            onChange={(e) => setStart(e.target.value)} />
+        </div>
+        <div className="form-field">
+          <label>结束</label>
+          <input className="minput" style={{ width: 118 }} value={end}
+            onChange={(e) => setEnd(e.target.value)} />
+        </div>
+        <div className="form-field">
+          <label>每期金额</label>
+          <input className="minput" style={{ width: 86 }} value={amount}
+            onChange={(e) => setAmount(e.target.value)} />
+        </div>
+        <div className="form-field">
+          <label>频率</label>
+          <Segmented options={[{ value: "monthly", label: "每月" }, { value: "weekly", label: "每周" }]}
+            value={freq} onChange={setFreq} />
+        </div>
+        <div className="form-field">
+          <label>方式</label>
+          <Segmented options={[{ value: "fixed", label: "等额" }, { value: "value_avg", label: "市值定投" }]}
+            value={mode} onChange={setMode} />
+        </div>
+        <div className="form-field">
+          <label>止盈 %</label>
+          <input className="minput" style={{ width: 70 }} value={tp}
+            placeholder="不设" onChange={(e) => setTp(e.target.value)} />
+        </div>
+        <div className="form-field">
+          <label>回撤加仓 %</label>
+          <input className="minput" style={{ width: 70 }} value={drop}
+            placeholder="不设" onChange={(e) => setDrop(e.target.value)} />
+        </div>
+        <button className="btn sm" onClick={() => void run()} disabled={busy}>
+          {busy ? "计算中…" : "开始回测"}
+        </button>
+      </div>
+
+      {err ? <div className="mt12"><ErrorBox error={err} /></div> : null}
+
+      {data ? (
+        <>
+          <div className="mini-grid mt12" style={{ gridTemplateColumns: "repeat(4, 1fr)" }}>
+            <Stat label="累计投入" value={`¥${money(data.invested)}`} />
+            <Stat label="期末市值" value={`¥${money(data.value)}`} />
+            <Stat label="总收益" value={pctPlain((data.pnl_pct ?? 0) * 100)}
+              tone={(data.pnl_pct ?? 0) >= 0 ? "up" : "down"}
+              hint={`¥${money(data.pnl)}`} />
+            <Stat label="年化（IRR）" value={data.irr === null ? "—" : pctPlain(data.irr * 100)}
+              tone={(data.irr ?? 0) >= 0 ? "up" : "down"} hint="资金加权" />
+            <Stat label="最大回撤" value={data.max_drawdown === null ? "—" : pctPlain(data.max_drawdown * 100)} />
+            <Stat label="买入笔数" value={String(data.trades)} />
+            <Stat label="区间" value={`${data.window.points} 个净值日`}
+              hint={`${data.window.start} ~ ${data.window.end}`} />
+            <Stat label="止盈次数"
+              value={String(data.records.filter((r) => r.action === "sell").length)} />
+          </div>
+
+          <div className="mt12">
+            <MultiLineChart
+              series={[
+                { name: "市值", color: "var(--accent)", points: curve.value },
+                { name: "累计投入", color: "var(--ma60)", points: curve.cost },
+              ]}
+              height={240}
+              fmtY={(v) => v.toFixed(0)}
+            />
+          </div>
+
+          {data.records.some((r) => r.action === "sell") ? (
+            <table className="tbl metric-tbl mt12">
+              <thead><tr><th>日期</th><th>动作</th><th>净值</th><th>金额</th><th>收益率</th></tr></thead>
+              <tbody>
+                {data.records.filter((r) => r.action === "sell").map((r) => (
+                  <tr key={r.date}>
+                    <td>{r.date}</td>
+                    <td>止盈赎回</td>
+                    <td className="num">{fmt(r.price, 4)}</td>
+                    <td className="num">¥{money(r.amount)}</td>
+                    <td><Chg value={r.ret === undefined ? null : r.ret * 100} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : null}
+        </>
+      ) : null}
+    </Panel>
+  );
+}
+
+// ------------------------------------------------------------ 详情
+
 export function FundView({
   fundKey, onPickFund, onPick, notify,
 }: {
@@ -79,26 +531,11 @@ export function FundView({
   onPick: (symbol: string) => void;
   notify: (msg: string, tone?: "ok" | "warn") => void;
 }) {
-  const [type, setType] = useState("all");
-  const [sort, setSort] = useState("1nzf");
-  const [rank, setRank] = useState<RankRow[] | null>(null);
-  const [rankErr, setRankErr] = useState<string | null>(null);
+  const [tab, setTab] = useState<"rank" | "screen" | "compare" | "dca">("rank");
   const [detail, setDetail] = useState<FundDetail | null>(null);
   const [detErr, setDetErr] = useState<string | null>(null);
   const [loadingDet, setLoadingDet] = useState(false);
-
-  const loadRank = useCallback(async () => {
-    setRankErr(null);
-    try {
-      const d = await api.fundRank(type, sort, "desc", 1, 40);
-      setRank(d.rows);
-    } catch (e) {
-      setRankErr(e instanceof Error ? e.message : String(e));
-      setRank([]);
-    }
-  }, [type, sort]);
-
-  useEffect(() => { void loadRank(); }, [loadRank]);
+  const [compareKeys, setCompareKeys] = useState<string[]>([]);
 
   const loadDetail = useCallback(async () => {
     if (!fundKey) { setDetail(null); return; }
@@ -118,10 +555,23 @@ export function FundView({
 
   const points = useMemo(() => {
     const pts = detail?.nav.points ?? [];
-    // 复权净值优先：单位净值会把分红扣掉，长期收益会被严重低估（血证见后端口径注释）
     return pts
       .filter((p) => (p.adj ?? p.nav) !== null)
       .map((p) => ({ date: p.date, value: (p.adj ?? p.nav) as number }));
+  }, [detail]);
+
+  const peerSeries = useMemo(() => {
+    const s = detail?.peer?.series ?? [];
+    return s.map((p) => ({ date: p.date, value: (p.rank / p.total) * 100 }));
+  }, [detail]);
+
+  const grandSeries = useMemo(() => {
+    const g = detail?.grand_total ?? [];
+    const colors = ["var(--accent)", "var(--ma60)", "#e0a33a"];
+    return g.map((it, i) => ({
+      name: it.name, color: colors[i % colors.length],
+      points: it.points.map((p) => ({ date: p.date, value: p.value * 100 })),
+    }));
   }, [detail]);
 
   const addWatch = async () => {
@@ -144,11 +594,17 @@ export function FundView({
     }
   };
 
+  const toggleCompare = (k: string) => {
+    setCompareKeys((prev) => prev.includes(k) ? prev.filter((x) => x !== k)
+      : prev.length >= 5 ? prev : [...prev, k]);
+  };
+
   const m = detail?.metrics;
+  const hd = detail?.holdings_detail;
+  const bs = detail?.buy_sell;
 
   return (
     <div className="stack">
-      {/* ---------------- 详情 ---------------- */}
       {fundKey ? (
         loadingDet && !detail ? <Loading text={`正在取 ${fundKey} 的净值与持仓…`} /> :
         detErr ? <ErrorBox error={detErr} onRetry={() => void loadDetail()} /> :
@@ -160,10 +616,18 @@ export function FundView({
                   <h1>{detail.name ?? detail.key}</h1>
                   <Badge tone="info">{KIND_LABEL[detail.kind] ?? detail.kind}</Badge>
                   <span className="stock-code">{detail.key}</span>
+                  {detail.peer?.rank ? (
+                    <Badge tone="warn">
+                      同类 {detail.peer.rank}/{detail.peer.total}
+                    </Badge>
+                  ) : null}
                 </div>
                 <div className="row gap8 mt8">
                   <button className="btn ghost sm" onClick={addWatch}>加入自选</button>
                   <AddPosition onAdd={addPortfolio} />
+                  <button className="btn ghost sm" onClick={() => toggleCompare(detail.key)}>
+                    {compareKeys.includes(detail.key) ? "移出对比" : "加入对比"}
+                  </button>
                   <button className="btn ghost sm" onClick={() => void loadDetail()}>刷新</button>
                 </div>
               </div>
@@ -179,52 +643,59 @@ export function FundView({
             </div>
 
             <Panel
-              title="风险收益（口径：复权净值 · 分红再投）"
+              title="风险收益"
               extra={<span className="muted tiny">
-                {m?.basis === "adj" ? "复权" : "单位净值"} · 样本 {m?.samples ?? 0} 个交易日
+                {m?.basis === "adj" ? "复权净值" : "单位净值"} · {m?.samples ?? 0} 个交易日
               </span>}
             >
               <div className="mini-grid">
                 <Stat label="年化收益" value={m?.annual_return === null ? "—" : pct((m?.annual_return ?? 0) * 100)}
-                  tone={(m?.annual_return ?? 0) >= 0 ? "up" : "down"}
-                  hint="几何年化，非日均×252" />
+                  tone={(m?.annual_return ?? 0) >= 0 ? "up" : "down"} hint="几何年化" />
                 <Stat label="最大回撤" value={m?.max_drawdown === null ? "—" : pct((m?.max_drawdown ?? 0) * 100)}
-                  tone="down" hint="历史峰值到谷底" />
+                  tone="down" />
                 <Stat label="年化波动" value={m?.volatility === null ? "—" : pct((m?.volatility ?? 0) * 100)} />
-                <Stat label="夏普" value={fmt(m?.sharpe)} hint="rf=2%" />
-                <Stat label="索提诺" value={fmt(m?.sortino)} hint="只惩罚下行波动" />
-                <Stat label="卡玛" value={fmt(m?.calmar)} hint="年化 / 最大回撤" />
+                <Stat label="夏普" value={fmt(m?.sharpe)} hint="rf 2%" />
+                <Stat label="索提诺" value={fmt(m?.sortino)} />
+                <Stat label="卡玛" value={fmt(m?.calmar)} />
                 <Stat label="日胜率" value={m?.win_rate === null ? "—" : pctPlain((m?.win_rate ?? 0) * 100, 1)} />
                 <Stat label="近1年" value={m?.period?.["1y"] === null ? "—" : pct((m?.period?.["1y"] ?? 0) * 100)}
                   tone={(m?.period?.["1y"] ?? 0) >= 0 ? "up" : "down"} />
               </div>
-              {m?.basis === "adj" ? (
-                <div className="honest mt12">
-                  基金长期业绩必须用<b>复权净值</b>（分红再投）。用单位净值会把分红扣掉 ——
-                  华夏成长 25 年单位净值只从 1.0 到 1.03（+3%），复权净值是 6.71（+571%）。
-                  用错口径会把好基金显示成垃圾，直接误导卖出。
-                </div>
-              ) : null}
             </Panel>
 
             <Panel title="净值走势" extra={
-              <span className="muted tiny">
-                源 {detail.source} · {points.length} 个点
-                {detail.source_period ? " · 阶段收益源方口径见下" : ""}
-              </span>
+              <span className="muted tiny">源 {detail.source} · {points.length} 个点</span>
             }>
               <LineChart points={points} height={230} fmtY={(v) => v.toFixed(3)} />
             </Panel>
 
-            <Panel title="阶段收益（本地口径：日历区间）" className="span-6">
+            {grandSeries.length ? (
+              <Panel title="业绩对比" className="span-6"
+                extra={<span className="muted tiny">起点归一，近半年</span>}>
+                <MultiLineChart series={grandSeries} baseline={0} height={220}
+                  fmtY={(v) => pct(v)} />
+              </Panel>
+            ) : null}
+
+            {detail.peer?.rank ? (
+              <Panel title="同类排名走势" className="span-6"
+                extra={<span className="muted tiny">
+                  {detail.peer.date ?? "—"} · {detail.peer.rank}/{detail.peer.total}
+                </span>}>
+                <LineChart points={peerSeries} height={220} yMin={0} yMax={100}
+                  baseline={50} fmtY={(v) => `${v.toFixed(0)}%`} area={false}
+                  color="var(--ma60)" />
+                <div className="tiny muted mt8">
+                  纵轴为同类百分位，越低越靠前；虚线是中位（50%）。
+                </div>
+              </Panel>
+            ) : null}
+
+            <Panel title="阶段收益" className="span-6">
               <PeriodGrid period={(m?.period ?? undefined) as Record<string, number | null>} />
-              <div className="muted tiny mt8">
-                按自然日历回溯（近1月 = 今天往前推一月），不用"最后 N 根"——
-                基金与股票交易日不同，按根数对齐会让两个标的的"近一月"覆盖不同区间。
-              </div>
             </Panel>
 
-            <Panel title="源方阶段收益（仅对照，不与本地混算）" className="span-6">
+            <Panel title="阶段收益（源方口径）" className="span-6">
               {detail.source_period ? (
                 <div className="kv-grid">
                   {(["1m", "3m", "6m", "1y"] as const).map((k) => (
@@ -238,14 +709,10 @@ export function FundView({
                   ))}
                 </div>
               ) : <Empty>该源未提供阶段收益</Empty>}
-              <div className="muted tiny mt8">
-                源方用"近 N 月自然日整除"，本地用"日历回溯"，边界可能差 1~3 天。
-                同屏并列的两个数字若不同，以本地口径做横向比较。
-              </div>
             </Panel>
 
             {detail.evaluation?.items?.length ? (
-              <Panel title="能力评分（源方五维）" className="span-6"
+              <Panel title="能力评分" className="span-6"
                 extra={<Badge tone="info">综合 {fmt(detail.evaluation.avg, 1)}</Badge>}>
                 {detail.evaluation.items.map((it) => (
                   <div className="score-row" key={it.name}>
@@ -296,6 +763,100 @@ export function FundView({
               </Panel>
             ) : null}
 
+            {hd?.stocks?.length ? (
+              <Panel title="重仓持股" className="span-6"
+                extra={<span className="muted tiny">
+                  {hd.report_date ?? "—"} · 前十占净值 {pctPlain((hd.coverage ?? 0) * 100)}
+                </span>}>
+                <table className="tbl metric-tbl">
+                  <thead><tr><th>#</th><th>股票</th><th>占净值</th><th>持仓市值(万)</th></tr></thead>
+                  <tbody>
+                    {hd.stocks.map((s) => (
+                      <tr key={s.code} className="clickable"
+                        onClick={() => onPick(`${s.code.startsWith("6") ? "sh" : "sz"}${s.code}`)}>
+                        <td className="num muted">{s.rank}</td>
+                        <td>
+                          <div className="cell-name">{s.name}</div>
+                          <div className="cell-code">{s.code}</div>
+                        </td>
+                        <td style={{ minWidth: 92 }}>
+                          <div className="wbar">
+                            <span className="num" style={{ width: 44 }}>
+                              {s.weight === null ? "—" : pctPlain(s.weight * 100)}
+                            </span>
+                            <span className="wbar-track">
+                              <span className="wbar-fill"
+                                style={{ width: `${Math.min(100, (s.weight ?? 0) * 100 * 8)}%` }} />
+                            </span>
+                          </div>
+                        </td>
+                        <td className="num muted">{fmt(s.value, 0)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </Panel>
+            ) : detail.holdings?.length ? (
+              <Panel title="前十大持仓" className="span-6">
+                <div className="chips" style={{ justifyContent: "flex-start", gap: 6 }}>
+                  {detail.holdings.map((h) => (
+                    <button key={h.key} className="badge info" style={{ cursor: "pointer", border: 0 }}
+                      onClick={() => onPick(h.key)}>
+                      {h.name ?? h.code}
+                    </button>
+                  ))}
+                </div>
+              </Panel>
+            ) : null}
+
+            {hd?.bonds?.length ? (
+              <Panel title="重仓债券" className="span-6"
+                extra={<span className="muted tiny">{hd.report_date ?? "—"}</span>}>
+                <table className="tbl metric-tbl">
+                  <thead><tr><th>#</th><th>债券</th><th>占净值</th></tr></thead>
+                  <tbody>
+                    {hd.bonds.map((b) => (
+                      <tr key={b.code}>
+                        <td className="num muted">{b.rank}</td>
+                        <td>
+                          <div className="cell-name">{b.name}</div>
+                          <div className="cell-code">{b.code}</div>
+                        </td>
+                        <td className="num">{b.weight === null ? "—" : pctPlain(b.weight * 100)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </Panel>
+            ) : null}
+
+            {bs && bs.categories?.length ? (
+              <Panel title="申购赎回" className="span-6"
+                extra={<span className="muted tiny">单位 亿份</span>}>
+                <table className="tbl metric-tbl">
+                  <thead>
+                    <tr><th>报告期</th><th>申购</th><th>赎回</th><th>净申赎</th><th>总份额</th></tr>
+                  </thead>
+                  <tbody>
+                    {bs.categories.map((c, i) => {
+                      const p = bs.purchase[i], r = bs.redeem[i];
+                      const net = p === null || r === null || p === undefined || r === undefined
+                        ? null : p - r;
+                      return (
+                        <tr key={c}>
+                          <td>{c}</td>
+                          <td className="num muted">{fmt(p)}</td>
+                          <td className="num muted">{fmt(r)}</td>
+                          <td><Chg value={net} suffix="" digits={2} /></td>
+                          <td className="num muted">{fmt(bs.shares[i])}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </Panel>
+            ) : null}
+
             {detail.asset_allocation?.categories?.length ? (
               <Panel title="资产配置与规模" className="span-6">
                 <table className="tbl metric-tbl">
@@ -303,7 +864,7 @@ export function FundView({
                     <tr><th>报告期</th><th>股票</th><th>债券</th><th>现金</th><th>净资产(亿)</th></tr>
                   </thead>
                   <tbody>
-                    {detail.asset_allocation.categories.slice(-6).reverse().map((c, i, arr) => {
+                    {detail.asset_allocation.categories.slice(-6).reverse().map((c, i) => {
                       const idx = detail.asset_allocation!.categories.length - 1 - i;
                       return (
                         <tr key={c}>
@@ -328,19 +889,29 @@ export function FundView({
               </Panel>
             ) : null}
 
-            {detail.holdings?.length ? (
-              <Panel title="前十大持仓（点击进入个股）" className="span-6"
-                extra={<span className="muted tiny">按报告期披露，滞后于行情</span>}>
-                <div className="chips" style={{ justifyContent: "flex-start", gap: 6 }}>
-                  {detail.holdings.map((h) => (
-                    <button key={h.key} className="badge info" style={{ cursor: "pointer", border: 0 }}
-                      onClick={() => onPick(h.key)}>
-                      {h.name ?? h.code}
-                    </button>
-                  ))}
-                </div>
-                <div className="muted tiny mt8">
-                  基金持仓是季度披露的，只能看"上一季在买什么"，不能当实时仓位。
+            {detail.dividends?.length ? (
+              <Panel title="分红与折算" className="span-6"
+                extra={<span className="muted tiny">{detail.dividends.length} 次</span>}>
+                <div className="scroll-y" style={{ maxHeight: 240 }}>
+                  <table className="tbl metric-tbl">
+                    <thead><tr><th>除权日</th><th>类型</th><th>每份(元)</th><th>占净值</th></tr></thead>
+                    <tbody>
+                      {detail.dividends.slice(-14).reverse().map((d) => (
+                        <tr key={`${d.date}-${d.kind}`}>
+                          <td>{d.date}</td>
+                          <td>
+                            <Badge tone={d.kind === "cash" ? "" : "info"}>
+                              {d.kind === "cash" ? "现金分红" : "份额折算"}
+                            </Badge>
+                          </td>
+                          <td className="num">{fmt(d.per_share, 4)}</td>
+                          <td className="num muted">
+                            {d.ratio === null ? "—" : pctPlain(d.ratio * 100)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               </Panel>
             ) : null}
@@ -360,76 +931,44 @@ export function FundView({
                   成交额 {money(detail.quote.amount)}
                 </div>
               ) : null}
-              <div className="muted tiny mt8">
-                费率随申购金额/渠道变化，这里取的是源方默认档，实际以销售平台为准。
-              </div>
             </Panel>
           </>
         ) : null
       ) : (
         <div className="note-bar">
           在右上角搜索框输入基金代码或名称（如 <b>510300</b> / <b>创新药</b> / <b>华夏成长</b>），
-          或点下方排行里的任意一只，即可查看净值、风险指标、经理、持仓与费率。
+          或点下方排行里的任意一只，查看净值、风险指标、经理、持仓、分红与费率。
         </div>
       )}
 
-      {/* ---------------- 排行 ---------------- */}
-      <Panel
-        title="基金排行"
-        extra={
-          <div className="row gap8">
-            <Segmented options={TYPES} value={type} onChange={setType} />
-            <select className="minput" style={{ width: 96 }} value={sort}
-              onChange={(e) => setSort(e.target.value)}>
-              {SORTS.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
-            </select>
-          </div>
-        }
-        dense
-      >
-        {rankErr ? <div style={{ padding: 12 }}><ErrorBox error={rankErr} onRetry={loadRank} /></div> : null}
-        {rank === null ? <div style={{ padding: 12 }}><Loading text="正在取基金排行…" /></div>
-          : rank.length === 0 ? <Empty>该分类下没有取到数据</Empty> : (
-            <div className="scroll-y" style={{ maxHeight: 420 }}>
-              <table className="tbl">
-                <thead>
-                  <tr>
-                    <th>基金</th><th>单位净值</th><th>近1周</th><th>近1月</th>
-                    <th>近3月</th><th>近1年</th><th>近3年</th><th>费率</th>
-                    <th>规模(亿)</th><th>评分</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {rank.map((r) => (
-                    <tr key={r.code} className="clickable" onClick={() => onPickFund(`of${r.code}`)}>
-                      <td>
-                        <div className="cell-name">{r.name}</div>
-                        <div className="cell-code">{r.code} · {r.established ?? "—"} 成立</div>
-                      </td>
-                      <td className="num">{fmt(r.nav, 4)}</td>
-                      <td><Chg value={r.ret_1w === null ? null : r.ret_1w * 100} /></td>
-                      <td><Chg value={r.ret_1m === null ? null : r.ret_1m * 100} /></td>
-                      <td><Chg value={r.ret_3m === null ? null : r.ret_3m * 100} /></td>
-                      <td><Chg value={r.ret_1y === null ? null : r.ret_1y * 100} /></td>
-                      <td><Chg value={r.ret_3y === null ? null : r.ret_3y * 100} /></td>
-                      <td className="num muted">{rate(r.fee_current)}</td>
-                      <td className="num muted">{fmt(r.scale)}</td>
-                      <td className="num muted">{fmt(r.score, 1)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-      </Panel>
-      <div className="muted tiny">
-        排行来自东财基金排行接口，按所选区间涨幅降序。点任意一行进入详情；
-        场外基金代码会补 `of` 前缀，避免与同码股票冲突（000001 是平安银行，of000001 是华夏成长）。
+      <div className="row between" style={{ marginTop: 4 }}>
+        <Segmented
+          options={[
+            { value: "rank", label: "排行" },
+            { value: "screen", label: "4433 筛选" },
+            { value: "compare", label: `对比${compareKeys.length ? ` (${compareKeys.length})` : ""}` },
+            { value: "dca", label: "定投回测" },
+          ]}
+          value={tab} onChange={setTab}
+        />
+        <span className="tiny muted">
+          {tab === "rank" ? "按所选区间涨幅排序，点任意一行进入详情。"
+            : tab === "screen" ? "近 1/2/3/5 年同类前 1/4，近 6/3 月同类前 1/3。"
+              : tab === "compare" ? "共同交易日对齐后归一比较，最多 5 只。"
+                : "按月或按周固定投入，止盈触发后全部赎回转为现金。"}
+        </span>
       </div>
+
+      {tab === "rank" ? (
+        <RankPanel onPickFund={onPickFund} compareKeys={compareKeys}
+          onAddCompare={toggleCompare} />
+      ) : null}
+      {tab === "screen" ? <ScreenPanel onPickFund={onPickFund} /> : null}
+      {tab === "compare" ? (
+        <ComparePanel keys={compareKeys} onRemove={toggleCompare}
+          onNeedPick={() => setTab("rank")} />
+      ) : null}
+      {tab === "dca" ? <DcaPanel fundKey={fundKey} /> : null}
     </div>
   );
-}
-
-function rate(v: number | null): string {
-  return v === null ? "—" : pctPlain(v);
 }

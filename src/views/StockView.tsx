@@ -119,8 +119,7 @@ export function StockView({
           <div className="stock-actions">
             <button className="btn ghost sm" onClick={addWatch}>加入自选</button>
             <AddPosition onAdd={addPortfolio} defaultShares={100} />
-            {/* 场内 ETF/LOF 的"基金视角"（净值/规模/持仓）在基金页，这里给个直达入口，
-                否则用户只能看到 K 线和指标，以为平台不支持基金。 */}
+            {/* 场内 ETF/LOF 的净值/规模/持仓在基金页，这里给直达入口 */}
             {/^(sh5|sz1[568])/.test(`${data.market}${data.symbol}`) ? (
               <button className="btn ghost sm"
                 onClick={() => onPickFund(`${data.market}${data.symbol}`)}>看基金详情</button>
@@ -167,8 +166,7 @@ export function StockView({
           <div className="row gap8">
             <span className="muted tiny">
               {data.kline.source ?? "—"} · 共 {data.kline.total} 根
-              {/* 复权口径跟着源走：新浪日K未复权，东财/腾讯前复权。
-                  不标出来，用户会把两套口径的价格当成同一套。 */}
+              {/* 复权口径跟着源走：新浪未复权，东财/腾讯前复权 */}
               {data.kline.fqt === "none" ? " · 未复权"
                 : data.kline.fqt === "qfq" ? " · 前复权" : ""}
               {data.kline.truncated
@@ -252,8 +250,7 @@ export function StockView({
         {flowErr ? <ErrorBox error={flowErr} /> : !flow ? <Loading text="正在取资金流…" /> :
           !flow.rows?.length ? <div className="empty">该标的没有资金流数据</div> : (
             <>
-              {/* 降级提示必须显式上屏：新浪兜底只给主力与超大单，
-                  大/中/小单会是"—"。不说明的话，用户会以为那三档真的是 0。 */}
+              {/* 降级时只给主力与超大单，大/中/小单为 —，必须显式说明 */}
               {flow.degraded ? (
                 <div className="warn-bar tiny mb8">{flow.degraded}</div>
               ) : null}
@@ -341,8 +338,7 @@ export function StockView({
                 </tbody>
               </table>
               <div className="honest mt8">
-                定期报告口径，<b>滞后一个季度</b>：{holders.end_date ?? "—"} 的数据反映的是一个季度前
-                的持仓，不能当实时信号用。{holders.note ?? ""}
+                定期报告口径，滞后一个季度（{holders.end_date ?? "—"}）。{holders.note ?? ""}
               </div>
             </>
           )}

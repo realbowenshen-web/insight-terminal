@@ -177,7 +177,7 @@ export function FlowView({ onPick }: { onPick: (s: string) => void }) {
           )}
       </Panel>
 
-      {/* ---------------- 国家队（诚实边界） ---------------- */}
+      {/* ---------------- 国家队 ---------------- */}
       <Panel title="国家队资金：能看什么、不能看什么" className="span-6">
         <div className="honest">
           <b>没有实时公开接口。</b>汇金、证金、社保的持仓只能在<b>定期报告</b>的十大股东里看到，

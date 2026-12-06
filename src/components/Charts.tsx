@@ -363,3 +363,145 @@ export function LineChart({
     </div>
   );
 }
+
+/** 多序列同轴折线。
+ *
+ * 为什么必须同轴同起点：把三只基金的曲线各画一张图，每张图的 y 轴会自动缩放，
+ * 于是"跌了 40% 的"和"涨了 40% 的"看起来幅度一样。只有共用一套 y 轴、
+ * 同一天归一到 1.0，才看得出谁真的跑赢。
+ * 序列按**日期下标**对齐（调用方保证同长度、同日期轴），不按日期重排。
+ */
+export function MultiLineChart({
+  series, height = 240, fmtY, baseline,
+}: {
+  series: { name: string; color: string; points: { date: string; value: number }[] }[];
+  height?: number;
+  fmtY?: (v: number) => string;
+  baseline?: number | null;
+}) {
+  const [ref, width] = useWidth<HTMLDivElement>();
+  const padL = 8, padR = 52, padT = 10, padB = 18;
+  const h = height - padT - padB;
+  const w = Math.max(10, width - padL - padR);
+  const valid = series.filter((s) => s.points.length >= 2);
+  const n = valid.length ? Math.max(...valid.map((s) => s.points.length)) : 0;
+  if (!width || !n) {
+    return <div ref={ref} className="chart-empty" style={{ height }}>
+      {width ? "数据不足，无法画图" : ""}
+    </div>;
+  }
+  const all: number[] = [];
+  for (const s of valid) for (const p of s.points) if (Number.isFinite(p.value)) all.push(p.value);
+  if (baseline !== null && baseline !== undefined) all.push(baseline);
+  const lo0 = Math.min(...all), hi0 = Math.max(...all);
+  const pad = (hi0 - lo0) * 0.08 || Math.abs(hi0) * 0.02 || 1;
+  const lo = lo0 - pad, hi = hi0 + pad;
+  const x = (i: number) => padL + (i / Math.max(1, n - 1)) * w;
+  const y = (v: number) => padT + (1 - (v - lo) / Math.max(1e-9, hi - lo)) * h;
+  const fy = fmtY ?? ((v: number) => v.toFixed(2));
+  const first = valid[0]?.points[0]?.date ?? "";
+  const lastDate = valid[0]?.points[valid[0].points.length - 1]?.date ?? "";
+
+  return (
+    <div ref={ref} className="chart-wrap" style={{ height }}>
+      <svg width={width} height={height} className="chart">
+        {baseline !== null && baseline !== undefined ? (
+          <line x1={padL} x2={padL + w} y1={y(baseline)} y2={y(baseline)}
+            className="baseline" strokeDasharray="4 4" />
+        ) : null}
+        {valid.map((s) => {
+          const d = s.points
+            .map((p, i) => `${i === 0 ? "M" : "L"}${x(i).toFixed(1)},${y(p.value).toFixed(1)}`)
+            .join(" ");
+          const lp = s.points[s.points.length - 1];
+          return (
+            <g key={s.name}>
+              <path d={d} fill="none" stroke={s.color} strokeWidth={1.6} />
+              <text x={padL + w + 6} y={y(lp.value) + 3.5} className="axis-text"
+                style={{ fill: s.color }}>
+                {fy(lp.value)}
+              </text>
+            </g>
+          );
+        })}
+        <text x={padL} y={height - 4} className="axis-text">{first.slice(0, 10)}</text>
+        <text x={padL + w} y={height - 4} className="axis-text" textAnchor="end">
+          {lastDate.slice(0, 10)}
+        </text>
+      </svg>
+      <div className="chart-legend">
+        {valid.map((s) => (
+          <span key={s.name} className="lg-item">
+            <i style={{ background: s.color }} />{s.name}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** 带分位线的单一序列：比值/溢价这类"看相对位置"的指标用它。
+ *
+ * `bands` 画水平虚线（如 15%/50%/85% 分位），`marks` 在曲线上打点（历史触发日）。
+ * 不用柱状：比值的绝对值没有意义，有意义的是"它现在在历史分布的哪个位置"。
+ */
+export function BandChart({
+  points, bands, marks, height = 230, fmtY, color = "var(--accent)",
+}: {
+  points: { date: string; value: number }[];
+  bands?: { value: number; label: string; tone?: "low" | "mid" | "high" }[];
+  marks?: { date: string; value: number }[];
+  height?: number;
+  fmtY?: (v: number) => string;
+  color?: string;
+}) {
+  const [ref, width] = useWidth<HTMLDivElement>();
+  const padL = 8, padR = 56, padT = 10, padB = 18;
+  const h = height - padT - padB;
+  const w = Math.max(10, width - padL - padR);
+  const vals = points.map((p) => p.value).filter((v) => Number.isFinite(v));
+  if (!width || vals.length < 2) {
+    return <div ref={ref} className="chart-empty" style={{ height }}>
+      {width ? "数据不足，无法画图" : ""}
+    </div>;
+  }
+  const bs = (bands ?? []).map((b) => b.value).filter((v) => Number.isFinite(v));
+  const lo0 = Math.min(...vals, ...bs), hi0 = Math.max(...vals, ...bs);
+  const pad = (hi0 - lo0) * 0.08 || Math.abs(hi0) * 0.02 || 1;
+  const lo = lo0 - pad, hi = hi0 + pad;
+  const x = (i: number) => padL + (i / Math.max(1, points.length - 1)) * w;
+  const y = (v: number) => padT + (1 - (v - lo) / Math.max(1e-9, hi - lo)) * h;
+  const fy = fmtY ?? ((v: number) => v.toFixed(2));
+  const d = points
+    .map((p, i) => `${i === 0 ? "M" : "L"}${x(i).toFixed(1)},${y(p.value).toFixed(1)}`)
+    .join(" ");
+  const idxOf = new Map(points.map((p, i) => [p.date, i]));
+  const last = points[points.length - 1];
+
+  return (
+    <div ref={ref} className="chart-wrap" style={{ height }}>
+      <svg width={width} height={height} className="chart">
+        {(bands ?? []).map((b) => (
+          <g key={b.label}>
+            <line x1={padL} x2={padL + w} y1={y(b.value)} y2={y(b.value)}
+              className={`band-line ${b.tone ?? "mid"}`} strokeDasharray="4 4" />
+            <text x={padL + w + 6} y={y(b.value) + 3.5} className="axis-text">
+              {b.label} {fy(b.value)}
+            </text>
+          </g>
+        ))}
+        <path d={`${d} L${x(points.length - 1).toFixed(1)},${(padT + h).toFixed(1)} L${padL},${(padT + h).toFixed(1)} Z`}
+          fill={color} opacity={0.08} />
+        <path d={d} fill="none" stroke={color} strokeWidth={1.6} />
+        {(marks ?? []).map((m) => {
+          const i = idxOf.get(m.date);
+          if (i === undefined) return null;
+          return <circle key={m.date} cx={x(i)} cy={y(m.value)} r={2.6} className="band-mark" />;
+        })}
+        <circle cx={x(points.length - 1)} cy={y(last.value)} r={3.2} fill={color} />
+        <text x={padL} y={height - 4} className="axis-text">{points[0].date}</text>
+        <text x={padL + w} y={height - 4} className="axis-text" textAnchor="end">{last.date}</text>
+      </svg>
+    </div>
+  );
+}

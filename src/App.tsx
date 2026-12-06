@@ -11,15 +11,17 @@ import { FundView } from "./views/Fund";
 import { PortfolioView } from "./views/Portfolio";
 import { FlowView } from "./views/Flow";
 import { ValuationView } from "./views/Valuation";
+import { RegimeView } from "./views/Regime";
 
 type ViewKey =
   | "overview" | "watchlist" | "stock" | "fund" | "portfolio"
-  | "flow" | "valuation" | "scanner" | "backtest" | "timing" | "diag";
+  | "flow" | "valuation" | "regime" | "scanner" | "backtest" | "timing" | "diag";
 
-/** 分组导航：13 个平铺项会让用户找不到东西，按"看市场 / 管钱 / 找机会 / 工具"分开。 */
+/** 分组导航：看市场 / 管钱 / 找机会 / 工具 */
 const NAV: { key: ViewKey; label: string; hint: string; icon: string; group?: string }[] = [
   { key: "overview", label: "市场总览", hint: "指数 / 情绪 / 板块 / 估值", icon: "M3 3h7v7H3zM14 3h7v4h-7zM14 10h7v11h-7zM3 13h7v8H3z", group: "看市场" },
   { key: "valuation", label: "估值与性价比", hint: "PE 分位 / 股债性价比", icon: "M3 17l6-6 4 4 7-7M14 8h7v7", group: "看市场" },
+  { key: "regime", label: "市场位置", hint: "底部信号 / 股债 / 风格轮动", icon: "M4 18h16M6 18V9m6 9V5m6 13v-6", group: "看市场" },
   { key: "flow", label: "资金面", hint: "北向 / 龙虎榜 / 大宗 / 调研", icon: "M12 2v20M17 6l-5-4-5 4M7 18l5 4 5-4", group: "看市场" },
   { key: "watchlist", label: "自选池", hint: "股票 + 基金同池", icon: "M12 3l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L12 17l-5.6 3.2 1.3-6.3L3 9.6l6.3-.7z", group: "管钱" },
   { key: "portfolio", label: "我的组合", hint: "盈亏 / 集中度 / 相关性", icon: "M4 7h16v13H4zM8 7V4h8v3M4 12h16", group: "管钱" },
@@ -309,6 +311,7 @@ export default function App() {
           ) : null}
           {view === "flow" ? <FlowView onPick={goStock} /> : null}
           {view === "valuation" ? <ValuationView /> : null}
+          {view === "regime" ? <RegimeView /> : null}
           {view === "stock" ? (
             <StockView
               symbol={symbol}

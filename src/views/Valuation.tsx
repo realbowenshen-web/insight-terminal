@@ -88,9 +88,8 @@ export function ValuationView() {
                 </tbody>
               </table>
               <div className="honest mt12">
-                ERP 越高，股票相对债券越便宜。它<b>不是择时信号</b>，是仓位倾向的参考：
-                ERP 处于历史高位时，长期资金往股票偏的胜率更高。
-                亏损股（PE≤0）不给 ERP —— 负的盈利收益率算出来的数没有经济含义。
+                ERP 越高，股票相对债券越便宜。它不是择时信号，是仓位倾向的参考。
+                亏损股（PE≤0）不计算 ERP。
               </div>
             </>
           )}

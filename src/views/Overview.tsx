@@ -189,7 +189,7 @@ function ValGlance({ items, spread, onGoto }: {
         </table>
         <div className="val-note muted tiny">
           股债性价比（ERP）= 指数盈利收益率 1/PE − 10 年期国债收益率，越高说明股票相对债券越划算。
-          {spread === null ? " 本轮国债或估值源取不到，该列显示 —。" : ""}
+          {spread === null ? " 国债或估值数据暂不可用，该列显示 —。" : ""}
           <button className="linkbtn" onClick={onGoto}>看完整口径与全部指数 →</button>
         </div>
       </div>
@@ -291,8 +291,7 @@ export function OverviewView({
       {data.warning ? <div className="warn-bar">{data.warning}</div> : null}
       {snap.note ? <div className="note-bar">{snap.note}</div> : null}
 
-      {/* 动线入口：把"看市场 → 判贵贱 → 追资金 → 管自己的钱"串成一条路。
-          没有这一条，用户从首页只能往下翻列表，估值/资金/组合三块就成了孤岛。 */}
+      {/* 动线入口：看市场 → 判贵贱 → 追资金 → 管自己的钱 */}
       <div className="quick-row">
         <button className="quick-chip" onClick={() => onGoto("valuation")}>
           <b>估值与性价比</b>
@@ -377,7 +376,7 @@ export function OverviewView({
 
       {evaErr ? (
         <div className="note-bar span-12">
-          指数估值源（蛋卷）本轮取不到，卡片上的分位已隐藏：{evaErr}。
+          指数估值数据暂不可用，卡片上的分位已隐藏：{evaErr}。
           行情主线不受影响，可到「估值与性价比」页重试。
         </div>
       ) : null}

@@ -20,10 +20,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** 带重试的请求。
  *
- * 为什么必须重试：sidecar 是 PyInstaller onefile，启动要解包（本机实测 1~4 秒），
- * 而窗口是立刻显示的。不重试的话首屏必然报一次"本机服务未响应"，
- * 用户看到的是"装好了但坏了"——即使 2 秒后服务已就绪（血证 2026-12-06）。
- * 只对**连不上**（status 0）重试；服务真返回 4xx/5xx 就照实抛，不要拿重试掩盖错误。
+ * sidecar 启动需要解包，窗口却是立刻显示的，首屏会短暂连不上。
+ * 只对连不上（status 0）重试；服务真返回 4xx/5xx 就照实抛。
  */
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   let lastErr: unknown = null;
@@ -372,6 +370,14 @@ export interface FundDetail {
   } | null;
   stock_position?: { date: string; ratio: number | null }[];
   holdings?: { code: string; market: string; key: string; name?: string | null }[];
+  /** 季报前十只的**权重**（`holdings` 只有名字，无法算集中度）。 */
+  holdings_detail?: HoldingsDetail | null;
+  peer?: PeerRank | null;
+  /** 本基金 / 同类平均 / 沪深300 三条累计收益，同起点归一。 */
+  grand_total?: { name: string; points: { date: string; value: number }[] }[];
+  buy_sell?: BuySell | null;
+  bond_codes?: { code: string; market: string }[];
+  dividends?: DividendRow[];
   fees?: { source_rate: number | null; current_rate: number | null; min_purchase: number | null } | null;
   quote?: Quote | null;
   source: string;
@@ -387,6 +393,138 @@ export interface RankRow {
   established: string | null; score: number | null;
   fee_original: number | null; fee_current: number | null;
   scale: number | null; kind: string; market: string;
+}
+
+/** 同类排名：`rank / total` 是**同类型基金内**的名次，不是全市场。 */
+export interface PeerRank {
+  rank: number | null; total: number | null; percentile: number | null;
+  date: string | null;
+  series: { date: string; rank: number; total: number }[];
+}
+
+/** 持仓权重（季报口径）。`coverage` 是前十只占净值比，不足 100% 是正常的。 */
+export interface HoldingsDetail {
+  report_date: string | null;
+  stocks: { rank: number; code: string; name: string; weight: number | null;
+    shares: number | null; value: number | null }[];
+  bonds: { rank: number; code: string; name: string; weight: number | null }[];
+  coverage: number | null;
+  source: string | null;
+}
+
+export interface DividendRow {
+  date: string; per_share: number; kind: "cash" | "split";
+  /** 每份派现占前一日净值的比例。`split` 时是份额折算，不是分红。 */
+  ratio: number | null;
+}
+
+export interface BuySell {
+  categories: string[];
+  purchase: (number | null)[];
+  redeem: (number | null)[];
+  shares: (number | null)[];
+}
+
+export interface Screen4433Row extends RankRow {
+  ranks: Record<string, { rank: number; total: number; pct: number; pass: boolean }>;
+}
+
+export interface Screen4433 {
+  rule: string; fund_type: string;
+  universe: number; matched: number;
+  rows: Screen4433Row[];
+  funnel: Record<string, number>;
+  note: string;
+  as_of: string;
+}
+
+export interface CompareItem {
+  key: string; name: string | null; kind: string; market: string;
+  metrics: FundMetrics | null;
+  peer: PeerRank | null;
+  start: string; end: string;
+  nav?: { date: string; value: number }[];
+  window?: {
+    start: string; end: string; return: number;
+    max_drawdown: number | null; volatility: number | null; sharpe: number | null;
+  };
+}
+
+export interface CompareResult {
+  items: CompareItem[];
+  errors: string[];
+  window: { start: string; end: string } | null;
+}
+
+export interface DcaResult {
+  key: string; name: string | null;
+  window: { start: string; end: string; points: number };
+  params: Record<string, number | string | null>;
+  invested: number; value: number; pnl: number;
+  pnl_pct: number | null;
+  /** 资金加权年化。定投必须用它 —— 简单年化会把分批投入的收益率算高。 */
+  irr: number | null;
+  max_drawdown: number | null;
+  trades: number;
+  records: { date: string; action: string; price: number; amount: number; ret?: number }[];
+  curve: { date: string; value: number; cost: number }[];
+  basis: string;
+}
+
+// ---------------- 市场位置 ----------------
+
+export interface BottomLight {
+  key: string; name: string; group: string;
+  unit: string; rule: string; threshold: number;
+  value: number | null;
+  percentile?: number | null;
+  available: boolean;
+  on: boolean;
+  note?: string | null;
+}
+
+export interface BottomLights {
+  lights: BottomLight[];
+  lit: number; available: number; total: number;
+  errors: string[];
+}
+
+export interface EquityBond {
+  base_date: string | null; as_of: string | null;
+  ratio: number | null;
+  percentile: number | null;
+  percentile_5y: number | null;
+  samples: number;
+  q05: number | null; q15: number | null; q50: number | null;
+  /** 当前比值跌到 15% 分位线还要跌多少（正数=还有空间）。 */
+  distance_to_q15: number | null;
+  triggers: { date: string; ratio: number }[];
+  forward: Record<string, { n: number; win_rate: number; avg: number }>;
+  series: { date: string; value: number }[];
+  tr_series: [string, number][];
+  bond_series: [string, number][];
+  note: string;
+}
+
+export interface StyleRotation {
+  start: string | null; as_of: string | null;
+  ratio: number | null; percentile: number | null;
+  q15: number | null; q50: number | null; q85: number | null;
+  zone: string;
+  samples: number;
+  high_triggers: { date: string; ratio: number }[];
+  low_triggers: { date: string; ratio: number }[];
+  high_forward: { n: number; win_rate: number; avg: number };
+  low_forward: { n: number; win_rate: number; avg: number };
+  series: { date: string; value: number }[];
+  note: string;
+}
+
+export interface RegimePosition {
+  as_of: string;
+  lights: BottomLights;
+  equity_bond: EquityBond;
+  style: StyleRotation;
 }
 
 // ---------------- 资金面 ----------------
@@ -430,13 +568,13 @@ export interface StockFlow {
     large: number | null; medium: number | null; small: number | null;
     close?: number | null; change_pct?: number | null }[];
   /** 走兜底源时的原因（东财不可用 → 新浪）。有值就必须上屏，
-   *  否则用户看不出"大/中/小单是 null"是缺数据还是真的 0。 */
+   *  否则无法区分"缺数据"与"真的是 0"。 */
   degraded?: string | null;
   note?: string | null;
 }
 
 /** 十大流通股东。`end_date` 是**报告期**（不是抓取日）—— 必须上屏，
- *  否则用户会把三个月前的持仓当成最新披露。 */
+ *  否则会把三个月前的持仓当成最新披露。 */
 export interface HolderResult {
   code: string; symbol?: string;
   end_date: string | null;
@@ -676,4 +814,26 @@ export const api = {
       version: string; db: string; as_of: string; all_ok: boolean;
       checks: DiagnosticCheck[];
     }>("/api/diagnostics"),
+
+  // ---------------- 市场位置 ----------------
+  regime: () => req<RegimePosition>("/api/regime/position"),
+  regimeLights: () => req<BottomLights>("/api/regime/lights"),
+
+  // ---------------- 基金筛选 / 对比 / 定投 ----------------
+  screen4433: (fundType = "gp", limit = 60) =>
+    req<Screen4433>("/api/funds/screen4433" + qs({ fund_type: fundType, limit })),
+
+  compareFunds: (keys: string[]) =>
+    req<CompareResult>("/api/funds/compare", {
+      method: "POST", body: JSON.stringify({ keys }),
+    }),
+
+  dca: (body: {
+    key: string; start: string; end: string; amount?: number;
+    freq?: "monthly" | "weekly" | "daily"; mode?: "fixed" | "value_avg";
+    take_profit?: number | null; add_on_drop?: number | null;
+    add_amount?: number | null;
+  }) => req<DcaResult>("/api/fund/dca", {
+    method: "POST", body: JSON.stringify(body),
+  }),
 };

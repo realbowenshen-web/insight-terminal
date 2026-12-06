@@ -126,9 +126,52 @@ def main() -> int:
     fe = get("/api/fund/sh510300")
     check("场内基金详情", fe, ["name"])
 
+    # 基金深度：权重/同类名次/业绩对比/申赎/分红 —— 少一块界面就是半张表
+    check("基金.持仓权重", fd, ["holdings_detail.stocks.0.weight",
+                                "holdings_detail.report_date",
+                                "holdings_detail.coverage"])
+    check("基金.同类排名", fd, ["peer.rank", "peer.total", "peer.series.0.rank"])
+    check("基金.业绩对比", fd, ["grand_total.0.points.0.value"])
+    check("基金.申赎", fd, ["buy_sell.categories.0", "buy_sell.purchase.0",
+                            "buy_sell.shares.0"])
+    check("基金.分红", fd, ["dividends.0.date", "dividends.0.kind",
+                            "dividends.0.per_share"])
+
     rk = get("/api/funds/rank?fund_type=all&size=5")
     rows_check("基金排行", rk, ["code", "name", "nav", "fee_current", "score",
                                 "scale", "ret_1y"])
+
+    s4 = get("/api/funds/screen4433?fund_type=gp&limit=5")
+    check("4433.总览", s4, ["universe", "matched", "funnel.1y", "note"])
+    rows_check("4433.结果", s4, ["code", "name", "ranks"])
+    if s4.get("rows"):
+        check("4433.分档", s4["rows"][0],
+              ["ranks.1y.rank", "ranks.1y.total", "ranks.1y.pct", "ranks.5y.pass"])
+
+    cmp_ = post("/api/funds/compare", {"keys": ["of000001", "of110022"]})
+    check("对比.区间", cmp_, ["window.start", "window.end"])
+    rows_check("对比.序列", {"rows": cmp_.get("items") or []},
+               ["key", "name", "nav", "window"], err_key="__none__")
+    if cmp_.get("items"):
+        check("对比.指标", cmp_["items"][0],
+              ["nav.0.value", "window.return", "window.max_drawdown",
+               "window.sharpe", "peer.rank"])
+
+    dca = post("/api/fund/dca", {"key": "of000001", "start": "2021-01-01",
+                                 "end": "2026-12-01", "amount": 1000})
+    check("定投.结果", dca, ["invested", "value", "pnl_pct", "irr",
+                             "max_drawdown", "curve.0.value", "curve.0.cost",
+                             "window.points"])
+
+    # ---- 市场位置 ----
+    rg = get("/api/regime/position")
+    check("市场位置.灯", rg, ["lights.lit", "lights.available", "lights.lights.0.key",
+                              "lights.lights.0.value", "lights.lights.0.on"])
+    check("市场位置.股债", rg, ["equity_bond.ratio", "equity_bond.percentile",
+                                "equity_bond.q15", "equity_bond.series.0.value",
+                                "equity_bond.forward.1y.win_rate"])
+    check("市场位置.风格", rg, ["style.ratio", "style.zone", "style.q15",
+                                "style.series.0.value", "style.high_forward.n"])
 
     # ---- 资金面 ----
     fb = get("/api/flow/board?limit=5")

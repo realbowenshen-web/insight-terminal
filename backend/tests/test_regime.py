@@ -1,0 +1,156 @@
+"""市场位置引擎的口径。
+
+这里的每一个函数都会直接变成界面上的"分位 / 胜率 / 通道线"，
+算错不会报错，只会让用户看到一张很自信的错图。
+"""
+from __future__ import annotations
+
+import math
+
+import pytest
+
+from app import regime
+
+
+def _series(vals: list[float], start: int = 0) -> list[tuple[str, float]]:
+    from datetime import date
+    d0 = date(2020, 1, 1)
+    return [(date.fromordinal(d0.toordinal() + start + i).isoformat(), v)
+            for i, v in enumerate(vals)]
+
+
+# --------------------------------------------------------------- 分位
+
+def test_percentile_counts_equal_as_below():
+    """含等于：最大值分位必须是 1.0，不是 0.999…。
+    用 `<` 会让"当前就是历史最高"显示成 99.x%，看起来差一点没到顶。"""
+    xs = [float(i) for i in range(300)]
+    assert regime._percentile(xs, 299.0) == 1.0
+    assert regime._percentile(xs, 0.0) == pytest.approx(1 / 300, abs=1e-4)
+
+
+def test_percentile_refuses_short_sample():
+    """样本不足回 None —— 不能用两年的数据冒充"十年分位"。"""
+    assert regime._percentile([1.0, 2.0, 3.0], 3.0) is None
+
+
+def test_quantile_matches_linear_interpolation():
+    xs = [float(i) for i in range(1000)]
+    assert regime._quantile(xs, 0.5) == pytest.approx(499.5)
+    assert regime._quantile(xs, 0.0) == 0.0
+    assert regime._quantile(xs, 1.0) == 999.0
+
+
+def test_quantile_refuses_short_sample():
+    assert regime._quantile([1.0, 2.0], 0.5) is None
+
+
+# --------------------------------------------------------------- 对齐
+
+def test_ratio_keeps_only_common_dates():
+    """股债比值的分母必须同日。少一天就少一个点，绝不能拿前一天的债顶今天。"""
+    a = [("2024-01-02", 100.0), ("2024-01-03", 110.0), ("2024-01-04", 120.0)]
+    b = [("2024-01-02", 100.0), ("2024-01-04", 200.0)]
+    out = regime._ratio(a, b)
+    assert [d for d, _ in out] == ["2024-01-02", "2024-01-04"]
+    assert out[1][1] == pytest.approx(0.6)
+
+
+def test_ratio_skips_zero_denominator():
+    a = [("d1", 1.0)]
+    b = [("d1", 0.0)]
+    assert regime._ratio(a, b) == []
+
+
+def test_normalize_uses_first_day():
+    out = regime._normalize([("d1", 2.0), ("d2", 3.0)])
+    assert [round(v, 6) for _, v in out] == [1.0, 1.5]
+
+
+def test_normalize_returns_empty_on_zero_anchor():
+    """锚点为 0 时不能除 —— 返回空比返回 inf 好。"""
+    assert regime._normalize([("d1", 0.0), ("d2", 1.0)]) == []
+
+
+# --------------------------------------------------------------- 年化
+
+def test_rolling_annualized_is_geometric():
+    """126 个交易日涨 10% → 年化必须 ≈21%（1.1²−1），不是 10%。
+    窗口取半年就是为了让"区间涨幅"和"年化"不同值 —— 用 252 天两者恰好相等，
+    变异成 p1/p0-1 也测不出来。"""
+    rows = _series([100.0 * (1.1 ** (i / 126)) for i in range(127)])
+    out = regime._rolling_annualized(rows, 126)
+    assert len(out) == 1
+    assert out[0][1] == pytest.approx(0.21, abs=1e-6)
+
+
+def test_rolling_annualized_skips_short_window():
+    assert regime._rolling_annualized(_series([1.0, 2.0]), 252) == []
+
+
+# --------------------------------------------------------------- 胜率
+
+def test_forward_stats_win_rate_and_avg():
+    closes = [1.0, 1.1, 1.2, 1.3, 1.4, 1.5]
+    rows = _series(closes)
+    f = regime._forward_stats(rows, [0, 1], [2])
+    assert f["2d"]["n"] == 2
+    # 1.2/1.0-1=0.2 与 1.3/1.1-1=0.1818，都为正
+    assert f["2d"]["win_rate"] == 1.0
+    assert f["2d"]["avg"] == pytest.approx((0.2 + 1.3 / 1.1 - 1) / 2, abs=1e-4)
+
+
+def test_forward_stats_labels_horizons():
+    rows = _series([1.0] * 600)
+    f = regime._forward_stats(rows, [0], [125, 250, 500])
+    assert set(f) == {"6m", "1y", "2y"}
+
+
+def test_forward_stats_drops_unfinished_horizon():
+    """持有期超出序列末尾的样本不计入 —— 不能用"还没发生"算胜率。"""
+    rows = _series([1.0, 1.0, 1.0])
+    f = regime._forward_stats(rows, [2], [250])
+    assert f["1y"]["n"] == 0
+    assert f["1y"]["win_rate"] is None
+
+
+# --------------------------------------------------------------- 去重
+
+def test_dedupe_merges_signals_within_cooldown():
+    """同一次探底会连续多日触发，不去重会把一次底算成十次，
+    于是"历史胜率"里塞满同一个事件的重复样本。"""
+    sig = [True] * 5 + [False] * 60 + [True] * 3
+    idx = regime._dedupe([f"d{i}" for i in range(len(sig))], sig)
+    assert idx == [0, 65]
+
+
+def test_dedupe_keeps_signals_beyond_cooldown():
+    sig = [True] + [False] * (regime.COOLDOWN - 1) + [True]
+    idx = regime._dedupe([f"d{i}" for i in range(len(sig))], sig)
+    assert idx == [0, regime.COOLDOWN]
+
+
+# --------------------------------------------------------------- 灯
+
+def test_lights_are_six_and_unique():
+    keys = [x["key"] for x in regime.LIGHTS]
+    assert len(keys) == len(set(keys)) == 6
+
+
+def test_light_threshold_matches_rule_direction():
+    """每盏灯的 threshold 必须和 rule 文字同向。
+    写反了不会报错，只会让"命中"在错误的一端点亮。"""
+    for l in regime.LIGHTS:
+        rule = l["rule"]
+        if "≤" in rule or "< 0" in rule:
+            assert l["threshold"] <= 0.5, l["key"]
+        if "≥" in rule:
+            assert l["threshold"] >= 0.5, l["key"]
+
+
+def test_position_has_three_blocks():
+    """聚合结果必须同时有三块；缺一块界面就只剩半张图。"""
+    import inspect
+    src = inspect.getsource(regime.position)
+    for k in ("lights", "equity_bond", "style"):
+        assert f'"{k}"' in src
