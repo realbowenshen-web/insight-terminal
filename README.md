@@ -52,3 +52,16 @@ git tag v0.1.1 && git push origin v0.1.1        # CI 自动构建三平台并发
 - 桌面壳 + Rust 侧真正启动 sidecar（退出 kill）+ 前端健康轮询
 - 更新通道闭环：createUpdaterArtifacts 产 `.sig` → latest.json（tauri-action）→ 前端检查/下载/重启
 - 后端冒烟测试 7 条（含拦截页、补0、幂等牙齿）
+
+## 诊断
+
+```bash
+# 只查更新通道（下载+验签，不安装）——客户机排查「为什么收不到更新」用这个
+InsightTerminal.exe --self-check
+```
+
+## 已知边界
+
+- Intel Mac 包不在 CI 矩阵（`macos-13` runner 无限期排队），需要时在 Intel 机本机构建
+- 未购买代码签名证书：Windows SmartScreen / macOS Gatekeeper 首次需手动放行一次
+- `--self-check` 验证到「下载+验签」，安装与重启由 tauri-plugin-updater 内置逻辑完成
