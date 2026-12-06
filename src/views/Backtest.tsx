@@ -485,7 +485,7 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
 
       {runs.length ? (
         <Panel title="回测历史" dense
-          extra={<span className="muted tiny">最近 {runs.length} 次 · 点参数可回填重跑</span>}>
+          extra={<span className="muted tiny">最近 {runs.length} 次 · 点「回填」用同一组参数重跑</span>}>
           <div className="scroll-y">
             <table className="tbl">
               <thead>
