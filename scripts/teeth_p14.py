@@ -127,6 +127,14 @@ TEETH = [
         "    base = dict(req.params or {})",
         [MT + "test_same_params_and_cost_for_all"],
     ),
+    (
+        "L14", "改回 ZoneInfo('Asia/Shanghai')（Windows 无 IANA 时区库，CI 红+无 Windows 包）",
+        O,
+        "    now = _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=8)))",
+        "    from zoneinfo import ZoneInfo\n"
+        "    now = _dt.datetime.now(ZoneInfo('Asia/Shanghai'))",
+        [OT + "test_no_zoneinfo_dependency_for_windows"],
+    ),
 ]
 
 

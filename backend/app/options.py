@@ -93,8 +93,10 @@ def _front_month(months: list[str]) -> str | None:
     就取 1 这么简单。
     """
     import datetime as _dt
-    from zoneinfo import ZoneInfo
-    now = _dt.datetime.now(ZoneInfo("Asia/Shanghai"))
+    # 不用 ZoneInfo("Asia/Shanghai")：Windows 自带的 Python 没有 IANA 时区库，
+    # 会抛 ZoneInfoNotFoundError（CI Windows job 真红过）。A 股一律按北京时间，
+    # 与 main.py 的 BJ = timezone(timedelta(hours=8)) 同一口径，无需 tzdata 依赖。
+    now = _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=8)))
     best, best_gap = None, None
     for m in months:
         try:

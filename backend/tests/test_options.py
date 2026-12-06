@@ -122,3 +122,19 @@ def test_max_pain_is_computed_on_one_month(monkeypatch):
     # 12 月只有 2800 一档：认购在价内、认沽在价外，买方总内在价值为 0
     assert out["stats"]["max_pain_month"] == "12月"
     assert out["stats"]["max_pain"] == pytest.approx(2.8)
+
+
+def test_no_zoneinfo_dependency_for_windows():
+    """Windows 自带的 Python 没有 IANA 时区库，ZoneInfo('Asia/Shanghai') 会抛
+    ZoneInfoNotFoundError —— CI Windows job 真红过一次，导致 Windows 资产没上传。
+    A 股固定按北京时间（UTC+8），与 main.py 的 BJ 同一口径，不需要 tzdata。
+    """
+    import inspect
+    src = inspect.getsource(options)
+    # 先剥注释与文档字符串：它们必然提到 ZoneInfo（在解释为什么不用），
+    # 直接扫全文会把正确说明当成缺陷。
+    code_only = "\n".join(
+        line for line in src.splitlines()
+        if not line.lstrip().startswith("#"))
+    assert "ZoneInfo" not in code_only
+    assert "zoneinfo" not in code_only
