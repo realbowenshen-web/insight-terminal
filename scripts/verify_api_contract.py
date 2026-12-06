@@ -37,6 +37,22 @@ def post(path: str, body: dict) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
+def get_optional(path: str) -> tuple[dict | None, str | None]:
+    """可能合法返回 502 的端点（如非交易时段的当日逐笔）。
+
+    返回 (数据, 错误)。契约校验不能因为「现在没开盘」就判失败 —— 但要
+    确认错误是源方给的理由，而不是接口 404 / 500 这种真故障。
+    """
+    try:
+        return get(path), None
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode("utf-8")).get("detail") or ""
+        except ValueError:
+            detail = ""
+        return None, str(detail)
+
+
 def rejected(path: str, body: dict) -> str:
     """发一个应当被拒的写入请求，返回后端给的拒绝理由（空串 = 竟然被接受了）。
 
@@ -60,6 +76,9 @@ def rejected(path: str, body: dict) -> str:
 
 FAILS: list[str] = []
 OKS: list[str] = []
+#: 因源方临时故障（限流/断连）这次没验到的项 —— 不打勾、也不算契约破裂，
+#: 但必须单独列出来，不能把「取不到」悄悄混进「通过」。
+UNVERIFIED: list[str] = []
 
 
 def _descend(cur, part: str):
@@ -443,6 +462,75 @@ def main() -> int:
     if runs.get("rows") and "initial_cash" not in (runs["rows"][0].get("config") or {}):
         FAILS.append("回测.历史：config 里没有 initial_cash，回填会丢本金")
 
+    # ---- 当日逐笔（非交易时段合法返回 502，不算契约破裂） ----
+    tk, tk_err = get_optional("/api/stock/sh600519/ticks?limit=100")
+    if tk_err:
+        if "没有返回任何逐笔" in str(tk_err):
+            OKS.append(f"逐笔  [非交易时段·源方明确无当日逐笔] {str(tk_err)[:60]}")
+        else:
+            # 网络失败 / 限流 / 断连 —— 这是源方临时故障，不是「非交易时段」。
+            # 不能伪装成合法降级打勾，也不能当成契约破裂判红：如实列为未验到。
+            UNVERIFIED.append(f"逐笔  [源方临时故障，本次未验到字段] {str(tk_err)[:60]}")
+    else:
+        check("逐笔", tk, ["code", "market", "rows.0.time", "rows.0.price",
+                           "rows.0.lots", "rows.0.side", "rows.0.amount",
+                           "stats.window.from", "stats.buy_ratio",
+                           "stats.big_threshold_lots", "requested", "returned",
+                           "source", "notes"])
+        num_check("逐笔", tk, ["stats.buy_amount", "stats.net_amount",
+                               "stats.big_threshold_lots"])
+        sides = {r.get("side") for r in (tk.get("rows") or [])}
+        if not sides <= {"buy", "sell", "neutral"}:
+            FAILS.append(f"逐笔：出现未知方向 {sides}")
+        # 主板 1 手 = 100 股：金额必须是价格 × 手数 × 100，不是砍掉两个数量级
+        if tk.get("rows") and tk["rows"][0].get("amount") is not None:
+            r0 = tk["rows"][0]
+            expect = round((r0.get("price") or 0) * (r0.get("lots") or 0) * 100, 2)
+            if abs((r0.get("amount") or 0) - expect) > 0.01:
+                FAILS.append(f"逐笔：金额 {r0.get('amount')} ≠ 价×手×100（{expect}）")
+
+    # ---- ETF 期权 ----
+    ou = get("/api/options/underlyings")
+    rows_check("期权.标的", ou, ["code", "name"])
+    oc = get("/api/options/chain?underlying=510050")
+    check("期权.链", oc, ["underlying", "underlying_name", "spot",
+                          "chain.0.month", "chain.0.strike", "chain.0.call.price",
+                          "chain.0.put.price", "months", "front_month",
+                          "stats.pcr_oi", "stats.max_pain", "stats.contracts",
+                          "source", "notes"])
+    num_check("期权.链", oc, ["spot", "chain.0.call.price", "chain.0.strike",
+                              "stats.pcr_oi", "stats.max_pain"])
+    st = oc.get("stats") or {}
+    # 三字段三种除数：现价 2.891 附近的认购不该是 0.219（乘了 10 倍）
+    _atm = oc.get("spot")
+    _itm_call = [r for r in (oc.get("chain") or [])
+                 if r.get("call") and (r.get("call") or {}).get("price")
+                 and abs(r["strike"] - (st.get("atm_strike") or -1)) < 1e-6]
+    if _atm and _itm_call:
+        p = _itm_call[0]["call"]["price"]
+        if not (0 <= p < _atm * 0.2):
+            FAILS.append(f"期权：平值认购 {p} 相对标的 {_atm} 明显偏高（价格除数错？）")
+    if any("隐含波动率" in n and "未提供" not in n for n in (oc.get("notes") or [])):
+        FAILS.append("期权：声称提供了隐含波动率，但源方那几列是 '-'")
+
+    # ---- 多标的 × 单策略回测 ----
+    bm = post("/api/backtest/multi", {
+        "symbols": ["600519", "000858"], "strategy": "ma_cross",
+        "bars": 300, "initial_cash": 300000})
+    check("回测.多标的", bm, ["strategy", "strategy_name", "params",
+                              "rows.0.symbol", "rows.0.stats.total_return",
+                              "rows.0.stats.excess_return",
+                              "rows.0.equity.0.equity", "rows.0.benchmark.buy_hold_return",
+                              "rows.0.lot.cash", "errors", "aligned", "window",
+                              "config", "notes"])
+    num_check("回测.多标的", bm, ["rows.0.stats.total_return",
+                                  "rows.0.stats.excess_return"])
+    if bm.get("aligned") and bm.get("window"):
+        for row in bm.get("rows") or []:
+            if row.get("range") != bm["window"]:
+                FAILS.append(f"回测.多标的：{row.get('symbol')} 的区间 {row.get('range')} "
+                             f"未对齐公共区间 {bm['window']}")
+
     # ---- 交易账本 ----
     # 只读校验，写操作一律走"应当被拒"的路径：契约脚本跑在开发机上，
     # 真写进去的记录万一中途崩了会留在用户账本里。
@@ -480,6 +568,10 @@ def main() -> int:
     print(f"\n通过 {len(OKS)} 项：")
     for o in OKS:
         print("  ✓ " + o)
+    if UNVERIFIED:
+        print(f"\n未验到 {len(UNVERIFIED)} 项（源方临时故障，非契约破裂）：")
+        for u in UNVERIFIED:
+            print("  ? " + u)
     if FAILS:
         print(f"\n失败 {len(FAILS)} 项：")
         for f in FAILS:

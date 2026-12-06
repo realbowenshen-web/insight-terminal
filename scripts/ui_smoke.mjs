@@ -14,7 +14,7 @@
  */
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { createReadStream, existsSync, statSync, mkdirSync, rmSync, appendFileSync } from "node:fs";
+import { createReadStream, readFileSync, existsSync, statSync, mkdirSync, rmSync, appendFileSync } from "node:fs";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -22,13 +22,22 @@ import { setTimeout as sleep } from "node:timers/promises";
 // 注意：不能用 `new URL(...).pathname` —— 它会把路径里的空格保留成 %20，
 // 于是 profile 与日志被写进一个名叫 `WorkBuddy%20AI` 的假目录，真目录里
 // 什么都看不到，排查时等于没有日志。必须走 fileURLToPath。
-const PROFILE = fileURLToPath(new URL("../.cdp-profile", import.meta.url));
+// 每次用一个新目录，不去 rm 上一次的：Chrome profile 有几百个文件，
+// 批量删除会撞上沙箱的 SAFE_DELETE_BULK_CONFIRM_REQUIRED 直接把脚本杀掉，
+// 表现为"巡检还没开始就退出"。旧目录交给 .gitignore + 系统临时回收。
+const PROFILE = fileURLToPath(new URL(
+  `../.cdp-profile-${process.pid}-${Date.now()}`, import.meta.url));
 
 const BASE = process.argv[2] && !process.argv[2].startsWith("--")
   ? process.argv[2]
   : null;   // 没给就自己起一个静态服务，省得还要另开一个进程（那个进程还容易被回收）
 const AS_JSON = process.argv.includes("--json");
 const DUMP = process.argv.includes("--dump");
+/** 让巡检指向另起的新后端（如 17878），而不是杀掉用户正在用的 17877 sidecar。
+ *  实现是在静态服务返回 JS 时把编译进 bundle 的 127.0.0.1:17877 换掉 ——
+ *  只影响本次巡检加载的页面，不碰 dist 文件，也不碰用户进程。 */
+const apiPortArg = process.argv.indexOf("--api-port");
+const API_PORT = apiPortArg >= 0 ? String(process.argv[apiPortArg + 1] || "17878") : null;
 const PORT = 9222;
 
 const CHROME =
@@ -37,10 +46,20 @@ const CHROME =
 /** 每个目标：路径 + 必须出现的串（接线证据）+ 允许的最长等待。
  *  required 里给的是面板标题的**子串**，改文案时这里要成对更新。 */
 const TARGETS = [
-  { name: "总览", path: "/?view=overview", required: ["全市场估值温度", "市场情绪", "行业板块"] },
+  // 总览要拉全市场几十页快照，首个目标还要等 Chrome 预热，默认 4s 常常不够 ——
+  // 给足时间，否则会偶发报「正文只有 123 字（疑似空白）」的假红。
+  { name: "总览", path: "/?view=overview",
+    required: ["全市场估值温度", "市场情绪", "行业板块"], wait: 8000 },
   { name: "估值", path: "/?view=valuation", required: ["估值", "分位"] },
   { name: "市场位置", path: "/?view=regime", required: ["市场位置"] },
   { name: "资金面", path: "/?view=flow", required: ["资金面"] },
+  {
+    // P14 新增独立视图。IV/希腊字母「源方未提供」这句话必须在，
+    // 不然用户会以为表里那些 '-' 是解析失败。
+    name: "ETF期权", path: "/?view=options",
+    required: ["ETF 期权", "PCR（持仓量）", "源方未提供"],
+    snip: "PCR（持仓量）", wait: 8000,
+  },
   { name: "自选池", path: "/?view=watchlist", required: ["自选"] },
   { name: "组合", path: "/?view=portfolio", required: ["组合"] },
   {
@@ -79,19 +98,26 @@ const TARGETS = [
     name: "个股·非两融",
     path: "/?view=stock&symbol=603999",
     required: ["不是融资融券标的"],
+    allowedErrors: ["status of 502"],
     wait: 8000,
   },
   {
     name: "个股",
     path: "/?view=stock&symbol=600519",
-    required: ["财报异常信号", "业绩预告", "融资融券"],
+    required: ["财报异常信号", "业绩预告", "融资融券", "当日逐笔成交"],
+    // 逐笔是东财单源，巡检连续打会临时 502；面板仍渲染、错误原文照显。
+    // 白名单只针对这条资源加载 502，真崩溃/空白/缺面板照样判失败。
+    allowedErrors: ["status of 502"],
     snip: "融资融券",
     wait: 8000,
   },
   { name: "选股器", path: "/?view=scanner", required: ["选股"] },
-  { name: "回测", path: "/?view=backtest", required: ["回测"] },
+  { name: "回测", path: "/?view=backtest", required: ["回测", "多标的"] },
   { name: "择时", path: "/?view=timing", required: ["择时"] },
-  { name: "诊断", path: "/?view=diag", required: ["数据源连通性", "口径与边界"] },
+  // 诊断 15 项逐项打数据源，全跑完要十几秒；required 只查静态面板标题，
+  // 但给足等待避免首屏骨架被误判成空白。
+  { name: "诊断", path: "/?view=diag",
+    required: ["数据源连通性", "口径与边界"], wait: 9000 },
 ];
 
 class Cdp {
@@ -197,7 +223,13 @@ if (!baseUrl) {
     if (!file.startsWith(dist)) { res.writeHead(403).end(); return; }
     if (!existsSync(file) || statSync(file).isDirectory()) file = join(dist, "index.html");
     res.writeHead(200, { "Content-Type": MIME[extname(file)] ?? "application/octet-stream" });
-    createReadStream(file).pipe(res);
+    if (API_PORT && extname(file) === ".js") {
+      const patched = readFileSync(file, "utf-8").replace(
+        /127\.0\.0\.1:17877/g, `127.0.0.1:${API_PORT}`);
+      res.end(patched);
+    } else {
+      createReadStream(file).pipe(res);
+    }
   });
   await new Promise((resolve) => staticServer.listen(0, "127.0.0.1", resolve));
   baseUrl = `http://127.0.0.1:${staticServer.address().port}`;
@@ -280,7 +312,9 @@ try {
       if (st.result.value === "complete") break;
       await sleep(150);
     }
-    await sleep(t.wait ?? 4000);
+    // 默认 6.5s：轻量视图首屏也要等 React 挂载 + 一次数据请求，
+    // 4s 在冷启动的 Chrome 上会偶发「正文只有 147 字」的假红。
+    await sleep(t.wait ?? 6500);
 
     const probe = await cdp.send(
       "Runtime.evaluate",
@@ -308,7 +342,13 @@ try {
     if (r.blank) problems.push("#root 无子节点（整页空白）");
     if ((r.len ?? 0) < 200) problems.push(`正文只有 ${r.len ?? 0} 字（疑似空白）`);
     if (r.missing?.length) problems.push("缺面板: " + r.missing.join(" / "));
-    if (log.length) problems.push(`${log.length} 条控制台报错`);
+    // 允许的已知源故障：逐笔是东财单源，连续探测会临时 502。界面已经把错误
+    // 原文显示出来了（required 面板仍齐全），这种 502 不是崩溃。但仍要区分：
+    // 只有「缺面板/空白/崩溃」都没发生时才放行，且只放行声明过的目标。
+    const benign = (t.allowedErrors ?? []);
+    const realErrors = log.filter((line) =>
+      !benign.some((pattern) => line.includes(pattern)));
+    if (realErrors.length) problems.push(`${realErrors.length} 条控制台报错`);
 
     rows.push({ 视图: t.name, 字数: r.len ?? 0, 结果: problems.length ? "✗ " + problems.join("；") : "✓", errors: log, snip: r.snip ?? "" });
     if (problems.length) failures++;

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import {
-  api, type BacktestBatchResult, type BacktestResult, type BacktestRunRow,
-  type StrategyMeta,
+  api, type BacktestBatchResult, type BacktestMultiResult,
+  type BacktestResult, type BacktestRunRow, type StrategyMeta,
 } from "../api";
 import { EquityChart, MultiLineChart } from "../components/Charts";
 import { Badge, Empty, ErrorBox, Loading, Panel, Segmented, Stat } from "../components/ui";
@@ -84,6 +84,10 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
   const [picked, setPicked] = useState<string[]>([]);
   const [batch, setBatch] = useState<BacktestBatchResult | null>(null);
   const [batchErr, setBatchErr] = useState<string | null>(null);
+  // 多标的 × 单策略：同一策略、参数、成本、区间，看它在哪只标的上成立。
+  const [multi, setMulti] = useState<BacktestMultiResult | null>(null);
+  const [multiErr, setMultiErr] = useState<string | null>(null);
+  const [multiSymbols, setMultiSymbols] = useState("600519,000858,601318,510300");
   const [runs, setRuns] = useState<BacktestRunRow[]>([]);
 
   useEffect(() => { setSym(symbol); }, [symbol]);
@@ -173,6 +177,30 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
     }
   };
 
+  const runMulti = async (cashOverride?: number) => {
+    setBusy(true); setMultiErr(null);
+    try {
+      const body = {
+        symbols: multiSymbols.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean),
+        strategy: key,
+        params,
+        initial_cash: cashOverride ?? (Number(cash) || 100000),
+        train_ratio: Number(trainRatio) || 0.7,
+        stop_loss_pct: stopLoss.trim() ? Number(stopLoss) : null,
+        take_profit_pct: takeProfit.trim() ? Number(takeProfit) : null,
+        trailing_stop_pct: trailing.trim() ? Number(trailing) : null,
+        slippage_bps: slippage.trim() ? Number(slippage) : null,
+        bars: Number(bars) || 500,
+      };
+      setMulti(await api.backtestMulti(body));
+    } catch (e) {
+      setMultiErr(e instanceof Error ? e.message : String(e));
+      setMulti(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const st = res?.stats;
   const oos = res?.oos_stats;
   const degraded = st && oos && st.total_return !== null && oos.total_return !== null
@@ -181,7 +209,7 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
   /** 按钮回调：先把输入框改成目标本金（用户看得见改了什么），再按这个值重跑。 */
   const raiseTo = (cost: number) => {
     setCash(String(cost));
-    void (mode === "single" ? run(cost) : runBatch(cost));
+    void (mode === "multi" ? runMulti(cost) : mode === "batch" ? runBatch(cost) : run(cost));
   };
 
   // 只在"一笔都没成交"时才提示加本金。已经成交过还弹"把本金调到 X"是误导：
@@ -198,14 +226,20 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
         <Segmented options={[
           { value: "single", label: "单策略" },
           { value: "batch", label: "横向对比" },
+          { value: "multi", label: "多标的" },
         ]} value={mode} onChange={setMode} />
       }>
         <div className="form-grid">
-          <label>股票代码
-            <input value={sym} placeholder="600519 / sh000001"
-              onChange={(e) => setSym(e.target.value)} />
+          <label>{mode === "multi" ? "标的列表（逗号分隔，2~20 只）" : "股票代码"}
+            {mode === "multi" ? (
+              <input value={multiSymbols} placeholder="600519,000858,510300"
+                onChange={(e) => setMultiSymbols(e.target.value)} />
+            ) : (
+              <input value={sym} placeholder="600519 / sh000001"
+                onChange={(e) => setSym(e.target.value)} />
+            )}
           </label>
-          {mode === "single" ? (
+          {mode !== "batch" ? (
             <label>策略
               <select value={key} onChange={(e) => choose(e.target.value)}>
                 {meta.map((m) => (
@@ -240,7 +274,7 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
           </label>
         </div>
 
-        {mode === "single" && current && Object.keys(params).length ? (
+        {mode !== "batch" && current && Object.keys(params).length ? (
           <div className="param-row">
             <span className="muted tiny">策略参数：</span>
             {Object.entries(params).map(([k, v]) => (
@@ -273,21 +307,118 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
 
         <div className="form-actions">
           <button className="btn"
-            onClick={() => void (mode === "batch" ? runBatch() : run())}
-            disabled={busy || !sym.trim() || (mode === "batch" && !picked.length)}>
-            {busy ? "回测中…" : mode === "batch" ? `跑 ${picked.length} 个策略` : "运行回测"}
+            onClick={() => void (mode === "multi" ? runMulti()
+              : mode === "batch" ? runBatch() : run())}
+            disabled={busy || (mode === "multi"
+              ? multiSymbols.split(/[,，\s]+/).filter(Boolean).length < 2
+              : !sym.trim()) || (mode === "batch" && !picked.length)}>
+            {busy ? "回测中…" : mode === "multi" ? "跑多标的对比"
+              : mode === "batch" ? `跑 ${picked.length} 个策略` : "运行回测"}
           </button>
           <span className="muted tiny">
             信号在收盘产生、次日开盘成交；涨跌停封板不成交；T+1；
             佣金万 2.5（最低 5 元）+ 印花税万 5（卖出）+ 过户费十万分之一
             {mode === "batch" ? "；各策略参数取默认值" : ""}
+            {mode === "multi" ? "；所有标的对齐到公共区间、共用同一套参数与成本" : ""}
           </span>
         </div>
-        <ErrorBox error={mode === "batch" ? batchErr : err}
-          onRetry={mode === "batch" ? runBatch : run} />
+        <ErrorBox error={mode === "multi" ? multiErr : mode === "batch" ? batchErr : err}
+          onRetry={mode === "multi" ? runMulti : mode === "batch" ? runBatch : run} />
       </Panel>
 
       {busy ? <Loading text="正在跑回测…" /> : null}
+
+      {mode === "multi" && multi ? (
+        <>
+          <div className="scan-summary">
+            <span>{multi.strategy_name} · {multi.rows.length} 只标的</span>
+            <span className="muted">
+              {multi.window ? `${multi.window.start} → ${multi.window.end}（已对齐）` : "区间未对齐，排名仅供参考"}
+            </span>
+            <span className="muted">{multi.rows[0]?.bars ?? 0} 根 · 共用参数与成本</span>
+          </div>
+
+          <Panel title="多标的对比 · 同一策略在哪只标的上成立" dense
+            extra={<span className="muted tiny">按总收益降序 · 对齐公共区间</span>}>
+            <div className="scroll-x">
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th>#</th><th>标的</th><th>总收益</th><th>超额</th>
+                    <th>最大回撤</th><th>夏普</th><th>胜率</th>
+                    <th>交易</th><th>样本外</th><th>区间</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {multi.rows.map((r, i) => {
+                    const s = r.stats;
+                    const o = r.oos_stats;
+                    return (
+                      <tr key={r.symbol}>
+                        <td className="muted tiny">{i + 1}</td>
+                        <td>
+                          <button className="link-btn" onClick={() => onPick(r.symbol)}>
+                            {r.symbol}
+                          </button>
+                        </td>
+                        <td className={`num ${(s?.total_return ?? 0) > 0 ? "up"
+                          : (s?.total_return ?? 0) < 0 ? "down" : ""}`}>
+                          {s?.total_return === null || s?.total_return === undefined
+                            ? "—" : pct(s.total_return * 100)}
+                        </td>
+                        <td className={`num ${(s?.excess_return ?? 0) > 0 ? "up"
+                          : (s?.excess_return ?? 0) < 0 ? "down" : ""}`}>
+                          {s?.excess_return === null || s?.excess_return === undefined
+                            ? "—" : pct(s.excess_return * 100)}
+                        </td>
+                        <td className="num down">
+                          {s?.max_drawdown === null || s?.max_drawdown === undefined
+                            ? "—" : pct(s.max_drawdown * 100)}
+                        </td>
+                        <td className="num">{fmt(s?.sharpe)}</td>
+                        <td className="num">{ratio(s?.win_rate, 1)}</td>
+                        <td className="num">{s?.trade_count ?? "—"}</td>
+                        <td className={`num ${(o?.total_return ?? 0) > 0 ? "up"
+                          : (o?.total_return ?? 0) < 0 ? "down" : ""}`}>
+                          {o?.total_return === null || o?.total_return === undefined
+                            ? "—" : pct(o.total_return * 100)}
+                        </td>
+                        <td className="muted tiny">{r.range.start} ~ {r.range.end}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {multi.errors.length ? (
+              <div className="honest mt8">
+                {multi.errors.map((e, i) => <div key={i}>{e.symbol}：{e.error}</div>)}
+              </div>
+            ) : null}
+            <div className="honest mt8">
+              {(multi.notes ?? []).map((n, i) => <div key={i}>{n}</div>)}
+            </div>
+          </Panel>
+
+          <Panel title="权益曲线对比" extra={
+            <span className="muted tiny">同一起点、同一区间归一</span>
+          }>
+            <MultiLineChart
+              height={320}
+              baseline={1}
+              fmtY={(v) => v.toFixed(2)}
+              series={multi.rows
+                .filter((r) => r.equity.length > 1 && r.equity[0].equity > 0)
+                .map((r, i) => ({
+                  name: r.symbol,
+                  color: LINE_COLORS[i % LINE_COLORS.length],
+                  points: r.equity.map((p) => ({
+                    date: p.date, value: p.equity / r.equity[0].equity,
+                  })),
+                }))} />
+          </Panel>
+        </>
+      ) : null}
 
       {mode === "batch" && batch ? (
         <>
@@ -517,6 +648,14 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
             </button>
           </div>
         </>
+      ) : null}
+
+      {mode === "multi" && !multi && !busy && !multiErr ? (
+        <Empty>
+          填 2~20 只标的（逗号分隔），选好策略后点「跑多标的对比」。
+          所有标的取公共日期区间、共用同一套参数与成本 —— 排名才可比，
+          否则"收益最高"的那只可能只是恰好覆盖了一段单边行情。
+        </Empty>
       ) : null}
 
       {mode === "single" && !res && !busy ? (

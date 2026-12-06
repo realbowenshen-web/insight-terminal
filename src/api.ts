@@ -1049,6 +1049,85 @@ export interface Financials {
   as_of: string;
 }
 
+// ---------------- 逐笔 / 期权 / 多标的回测 ----------------
+
+/** 当日逐笔的一笔。方向来自源方主动买卖标记，不是按涨跌反推。 */
+export interface TickRow {
+  time: string;
+  price: number | null;
+  lots: number | null;
+  deals: number | null;
+  side: "buy" | "sell" | "neutral";
+  /** 科创板为 null（交易单位特殊，不按 1 手 = 100 股估金额）。 */
+  amount: number | null;
+}
+export interface TickStats {
+  window: { from: string; to: string };
+  buy_lots: number; sell_lots: number; neutral_lots: number;
+  buy_amount: number | null; sell_amount: number | null;
+  net_amount: number | null;
+  buy_ratio: number | null;
+  big_threshold_lots: number; big_count: number; big_lots: number;
+  big_buy_lots: number; big_sell_lots: number; median_lots: number;
+}
+export interface StockTicks {
+  symbol: string; market: string;
+  rows: TickRow[]; stats: TickStats;
+  requested: number; returned: number;
+  source: string; notes: string[]; as_of: string;
+}
+
+/** 期权链里一行的一侧合约。moneyness 只有拿到标的价时才标。 */
+export interface OptionLeg {
+  code: string; name: string; month: string | null;
+  price: number | null; change_pct: number | null; change: number | null;
+  volume: number | null; open_interest: number | null;
+  strike: number;
+  moneyness?: "itm" | "otm" | "atm";
+}
+export interface OptionChainRow {
+  month: string | null; strike: number;
+  call: OptionLeg | null; put: OptionLeg | null;
+}
+export interface OptionChain {
+  underlying: string; underlying_name: string;
+  spot: number | null;
+  chain: OptionChainRow[];
+  months: string[]; front_month: string | null;
+  stats: {
+    call_oi: number; put_oi: number;
+    call_volume: number; put_volume: number;
+    pcr_oi: number | null; pcr_volume: number | null;
+    atm_strike: number | null; max_pain: number | null;
+    max_pain_month: string | null; contracts: number;
+  };
+  source: string; notes: string[]; as_of: string;
+}
+
+/** 多标的 × 单策略的一行。所有标的共用参数/成本/区间。 */
+export interface BacktestMultiRow {
+  symbol: string; code: string; market: string;
+  bars: number; range: { start: string; end: string };
+  split_date: string | null; source: string | null;
+  stats: BacktestStats | null;
+  oos_stats: BacktestStats | null;
+  benchmark: { buy_hold_return: number | null; buy_hold_max_dd: number | null };
+  warnings: string[];
+  lot?: LotInfo;
+  equity: { date: string; equity: number }[];
+}
+export interface BacktestMultiResult {
+  strategy: string; strategy_name: string;
+  params: Record<string, number>;
+  rows: BacktestMultiRow[];
+  errors: { symbol: string; error: string }[];
+  aligned: boolean;
+  window: { start: string; end: string } | null;
+  config: Record<string, number | null>;
+  notes: string[];
+  as_of: string;
+}
+
 // ---------------- 接口 ----------------
 
 type Q = Record<string, string | number | boolean | undefined>;
@@ -1098,6 +1177,17 @@ export const api = {
   quality: (symbol: string) =>
     req<QualityReport>(`/api/stock/${encodeURIComponent(symbol)}/quality`),
 
+  /** 当日逐笔。非交易时段源方返回空，界面照实显示原因。 */
+  stockTicks: (symbol: string, limit = 400) =>
+    req<StockTicks>(`/api/stock/${encodeURIComponent(symbol)}/ticks` + qs({ limit })),
+
+  optionUnderlyings: () =>
+    req<{ rows: { code: string; name: string }[] }>("/api/options/underlyings"),
+
+  /** ETF 期权 T 型报价。标的须是交易所已挂期权的产品。 */
+  optionChain: (underlying: string) =>
+    req<OptionChain>("/api/options/chain" + qs({ underlying })),
+
   backtest: (body: Record<string, unknown>) =>
     req<BacktestResult>("/api/backtest", {
       method: "POST", body: JSON.stringify(body),
@@ -1105,6 +1195,12 @@ export const api = {
 
   backtestBatch: (body: Record<string, unknown>) =>
     req<BacktestBatchResult>("/api/backtest/batch", {
+      method: "POST", body: JSON.stringify(body),
+    }),
+
+  /** 多标的 × 单策略：对齐区间、共用参数与成本，按收益排序。 */
+  backtestMulti: (body: Record<string, unknown>) =>
+    req<BacktestMultiResult>("/api/backtest/multi", {
       method: "POST", body: JSON.stringify(body),
     }),
 

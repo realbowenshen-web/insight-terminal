@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   api, type Financials, type HolderResult, type MarginData, type MinuteData,
   type PerformanceForecast, type QualityReport, type StockDetail,
-  type StockFlow, type StockValuation, type StrategyEvents,
+  type StockFlow, type StockTicks, type StockValuation, type StrategyEvents,
 } from "../api";
 import { CandleChart, IntradayChart } from "../components/Charts";
 import {
@@ -47,6 +47,9 @@ export function StockView({
   const [mgErr, setMgErr] = useState<string | null>(null);
   const [qa, setQa] = useState<QualityReport | null>(null);
   const [qaErr, setQaErr] = useState<string | null>(null);
+  // 逐笔只保留当日，且盘中变化快：进入页面取一次，用户可手动重取。
+  const [ticks, setTicks] = useState<StockTicks | null>(null);
+  const [ticksErr, setTicksErr] = useState<string | null>(null);
   // 策略历史触发：只在用户点开时取，一次一只策略，避免一进页面就打 11 个请求
   const [openStrat, setOpenStrat] = useState<string | null>(null);
   const [evMap, setEvMap] = useState<Record<string, StrategyEvents | string>>({});
@@ -180,6 +183,17 @@ export function StockView({
     })();
     return () => { alive = false; };
   }, [symbol]);
+
+  const loadTicks = useCallback(async () => {
+    setTicks(null); setTicksErr(null);
+    try {
+      setTicks(await api.stockTicks(symbol, 400));
+    } catch (e) {
+      setTicksErr(e instanceof Error ? e.message : String(e));
+    }
+  }, [symbol]);
+
+  useEffect(() => { void loadTicks(); }, [loadTicks]);
 
   const addWatch = async () => {
     try {
@@ -662,6 +676,58 @@ export function StockView({
             </div>
           ))}
         </div>
+      </Panel>
+
+      {/* ---------------- 当日逐笔 ---------------- */}
+      <Panel title="当日逐笔成交" className="span-6"
+        extra={
+          <span className="row" style={{ gap: 8 }}>
+            {ticks?.stats?.window ? (
+              <span className="muted tiny">
+                {ticks.stats.window.from} ~ {ticks.stats.window.to} · 最近 {ticks.returned} 笔
+              </span>
+            ) : null}
+            <button className="btn ghost sm" onClick={() => void loadTicks()}>重取</button>
+          </span>
+        }>
+        {ticksErr ? <ErrorBox error={ticksErr} onRetry={() => void loadTicks()} /> :
+          !ticks ? <Loading text="正在取当日逐笔…" /> : (
+            <>
+              <div className="stat-row">
+                <Stat label="主动买占比" value={pctPlain(
+                  ticks.stats.buy_ratio === null ? null : ticks.stats.buy_ratio * 100)}
+                  tone={ticks.stats.buy_ratio === null ? "" : ticks.stats.buy_ratio >= 0.5 ? "up" : "down"} />
+                <Stat label="主动净额" value={money(ticks.stats.net_amount)}
+                  tone={ticks.stats.net_amount === null ? "" : ticks.stats.net_amount > 0 ? "up" : ticks.stats.net_amount < 0 ? "down" : ""} />
+                <Stat label="大单笔数" value={fmt(ticks.stats.big_count, 0)}
+                  hint={`≥ ${fmt(ticks.stats.big_threshold_lots, 0)} 手`} />
+                <Stat label="大单主动买/卖" mono={false}
+                  value={`${fmt(ticks.stats.big_buy_lots, 0)} / ${fmt(ticks.stats.big_sell_lots, 0)} 手`} />
+              </div>
+              <table className="tbl metric-tbl" style={{ marginTop: 8 }}>
+                <thead>
+                  <tr><th>时间</th><th>价格</th><th>方向</th><th>手数</th><th>笔数</th><th>金额(估)</th></tr>
+                </thead>
+                <tbody>
+                  {[...ticks.rows].reverse().slice(0, 30).map((t, i) => (
+                    <tr key={`${t.time}-${i}`}>
+                      <td className="num muted">{t.time}</td>
+                      <td className="num">{fmt(t.price, 2)}</td>
+                      <td className={t.side === "buy" ? "up" : t.side === "sell" ? "down" : "muted"}>
+                        {t.side === "buy" ? "主动买" : t.side === "sell" ? "主动卖" : "中性"}
+                      </td>
+                      <td className="num">{fmt(t.lots, 0)}</td>
+                      <td className="num muted">{t.deals === null ? "—" : fmt(t.deals, 0)}</td>
+                      <td className="num">{t.amount === null ? "—" : money(t.amount)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div className="honest mt8">
+                {(ticks.notes ?? []).map((n, i) => <div key={i}>{n}</div>)}
+              </div>
+            </>
+          )}
       </Panel>
 
       {/* ---------------- 股东与国家队 ---------------- */}

@@ -14,10 +14,11 @@ import { PortfolioView } from "./views/Portfolio";
 import { FlowView } from "./views/Flow";
 import { ValuationView } from "./views/Valuation";
 import { RegimeView } from "./views/Regime";
+import { OptionsView } from "./views/Options";
 
 type ViewKey =
   | "overview" | "watchlist" | "stock" | "fund" | "portfolio"
-  | "flow" | "valuation" | "regime" | "scanner" | "backtest" | "timing" | "diag";
+  | "flow" | "valuation" | "regime" | "options" | "scanner" | "backtest" | "timing" | "diag";
 
 /** 分组导航：看市场 / 管钱 / 找机会 / 工具 */
 const NAV: { key: ViewKey; label: string; hint: string; icon: string; group?: string }[] = [
@@ -25,6 +26,7 @@ const NAV: { key: ViewKey; label: string; hint: string; icon: string; group?: st
   { key: "valuation", label: "估值与性价比", hint: "PE 分位 / 股债性价比", icon: "M3 17l6-6 4 4 7-7M14 8h7v7", group: "看市场" },
   { key: "regime", label: "市场位置", hint: "底部信号 / 股债 / 风格轮动", icon: "M4 18h16M6 18V9m6 9V5m6 13v-6", group: "看市场" },
   { key: "flow", label: "资金面", hint: "北向 / 龙虎榜 / 大宗 / 调研", icon: "M12 2v20M17 6l-5-4-5 4M7 18l5 4 5-4", group: "看市场" },
+  { key: "options", label: "ETF 期权", hint: "T型报价 / PCR / 最痛点位", icon: "M4 19h16M6 15l4-6 4 4 4-7", group: "看市场" },
   { key: "watchlist", label: "自选池", hint: "股票 + 基金同池", icon: "M12 3l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L12 17l-5.6 3.2 1.3-6.3L3 9.6l6.3-.7z", group: "管钱" },
   { key: "portfolio", label: "我的组合", hint: "盈亏 / 集中度 / 相关性", icon: "M4 7h16v13H4zM8 7V4h8v3M4 12h16", group: "管钱" },
   { key: "fund", label: "基金", hint: "场内 ETF/LOF + 场外", icon: "M3 19h18M6 19V9m5 10V5m5 14v-7", group: "管钱" },
@@ -78,28 +80,49 @@ function useServerHealth() {
   return { health, ready, version };
 }
 
-/** 更新检查：启动后查一次，有新版给出明确按钮，不静默改用户机器。 */
+/** 更新检查：启动后查一次，有新版给出明确按钮，不静默改用户机器。
+ *
+ * 远端客户的网络到 GitHub 未必通，所以"检查失败"必须说人话并给下一步动作 ——
+ * 只把原始异常摆在角落里，用户会以为软件坏了，然后一直用旧版。
+ */
 function useUpdater() {
   const [info, setInfo] = useState<{ version: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const [checked, setChecked] = useState(false);
 
-  useEffect(() => {
-    if (!("__TAURI_INTERNALS__" in window)) return;
-    (async () => {
-      try {
-        const { check } = await import("@tauri-apps/plugin-updater");
-        const { getVersion } = await import("@tauri-apps/api/app");
-        const cur = await getVersion();
-        const upd = await check();
-        // 插件只给 available，不给"差多少"。装的就是最新版却弹"有更新"，
-        // 用户点进去又被告知"已是最新" —— 这种横幅比不弹更糟，所以自己再比一次版本号。
-        if (upd?.available && upd.version !== cur) setInfo({ version: upd.version });
-      } catch (e) {
-        setMsg(`更新检查失败：${String(e)}`);
+  const run = useCallback(async (manual: boolean) => {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      setChecked(true);
+      if (manual) setMsg("浏览器里没有更新通道，请在桌面客户端里检查。");
+      return;
+    }
+    setBusy(true);
+    try {
+      const { check } = await import("@tauri-apps/plugin-updater");
+      const { getVersion } = await import("@tauri-apps/api/app");
+      const cur = await getVersion();
+      const upd = await check();
+      // 插件只给 available，不给"差多少"。装的就是最新版却弹"有更新"，
+      // 用户点进去又被告知"已是最新" —— 这种横幅比不弹更糟，所以自己再比一次版本号。
+      if (upd?.available && upd.version !== cur) {
+        setInfo({ version: upd.version });
+        setMsg(null);
+      } else {
+        setInfo(null);
+        if (manual) setMsg("已是最新版本。");
       }
-    })();
+    } catch (e) {
+      setInfo(null);
+      setMsg(`连不上更新源（GitHub），自动升级不可用。请联系维护者要新安装包，`
+        + `双击覆盖安装即可，数据不会丢。原始错误：${String(e)}`);
+    } finally {
+      setBusy(false);
+      setChecked(true);
+    }
   }, []);
+
+  useEffect(() => { void run(false); }, [run]);
 
   const install = useCallback(async () => {
     if (!("__TAURI_INTERNALS__" in window)) return;
@@ -118,18 +141,18 @@ function useUpdater() {
       setMsg("安装完成，正在重启…");
       await relaunch();
     } catch (e) {
-      setMsg(`更新失败：${String(e)}`);
+      setMsg(`更新失败：${String(e)}。可让维护者发新安装包，覆盖安装不会丢数据。`);
     } finally {
       setBusy(false);
     }
   }, []);
 
-  return { info, busy, msg, install };
+  return { info, busy, msg, install, checked, recheck: () => void run(true) };
 }
 
 export default function App() {
   const { health, ready, version } = useServerHealth();
-  const { info, busy, msg, install } = useUpdater();
+  const { info, busy, msg, install, checked, recheck } = useUpdater();
   // 支持 ?view=stock&symbol=600519 直达（截图验收 / 排障用）
   const boot = (() => {
     const p = new URLSearchParams(window.location.search);
@@ -378,6 +401,7 @@ export default function App() {
             <FundView fundKey={fundKey} onPickFund={goFund} onPick={goStock} notify={notify} />
           ) : null}
           {view === "flow" ? <FlowView onPick={goStock} /> : null}
+          {view === "options" ? <OptionsView onPick={goStock} /> : null}
           {view === "valuation" ? <ValuationView /> : null}
           {view === "regime" ? <RegimeView /> : null}
           {view === "stock" ? (
@@ -394,14 +418,34 @@ export default function App() {
           {view === "timing" ? <TimingView /> : null}
           {view === "diag" ? (
             <DiagnosticsView appVersion={appVersion} updateSlot={
-              info ? (
-                <div className="note-bar">
-                  发现新版本 v{info.version}
-                  <button className="btn sm" onClick={install} disabled={busy}>
-                    {busy ? "处理中…" : "下载并重启更新"}
+              <div className="stack" style={{ gap: 8 }}>
+                {info ? (
+                  <div className="note-bar">
+                    发现新版本 v{info.version}
+                    <button className="btn sm" onClick={install} disabled={busy}>
+                      {busy ? "处理中…" : "下载并重启更新"}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="tiny muted">
+                    {checked ? (msg ?? "已是最新版本。") : "正在检查更新…"}
+                  </div>
+                )}
+                <div className="row" style={{ gap: 8 }}>
+                  <button className="btn sm" onClick={recheck} disabled={busy}>
+                    重新检查更新
                   </button>
+                  <span className="tiny muted">
+                    更新源：GitHub Releases（自动升级需要能访问 github.com）
+                  </span>
                 </div>
-              ) : null
+                <div className="tiny muted">
+                  若这里一直显示「连不上更新源」：让维护者把新的
+                  <b> InsightTerminal_x.y.z_x64-setup.exe </b>
+                  发过来，双击覆盖安装即可 —— 程序装在用户目录，数据在
+                  <b> %APPDATA%\InsightTerminal </b>，覆盖安装与升级都不会动它。
+                </div>
+              </div>
             } />
           ) : null}
           </ErrorBoundary>

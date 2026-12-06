@@ -19,6 +19,7 @@ app-icon.png
 .shots/
 *.teeth-bak
 .cdp-profile/
+.cdp-profile-*/
 .cdp-chrome.log
 .cdp-manual.log
 .ui-smoke.out

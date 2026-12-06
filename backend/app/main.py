@@ -26,6 +26,8 @@ from . import funds
 from . import indicators as ind
 from . import journal
 from . import margin, quality
+from . import options as opt
+from . import ticks
 from . import portfolio, regime, valuation
 from . import sources, timing
 from .backtest import BacktestConfig, Bar, Backtester, CostModel, RiskConfig
@@ -48,7 +50,7 @@ def _type_label(kind: str | None) -> str:
     return _TYPE_LABEL.get(kind or "", kind or "未知")
 
 
-VERSION = "0.9.3"
+VERSION = "0.10.0"
 BJ = timezone(timedelta(hours=8))
 
 app = FastAPI(title="InsightTerminal", version=VERSION)
@@ -222,6 +224,24 @@ def diagnostics():
         return {"适用": fee["applicable"], "申购档": len(fee["purchase"]),
                 "赎回档": len(fee["redeem"])}
 
+    def _ticks_check() -> dict:
+        """逐笔自检：源方只留当日，非交易时段返回空是正常的，不能判故障。"""
+        try:
+            t = ticks.stock_ticks("600519", "sh", 50)
+            return {"笔数": t["returned"],
+                    "主买占比": (t["stats"] or {}).get("buy_ratio"),
+                    "窗口": (t["stats"] or {}).get("window"), "源": t["source"]}
+        except SourceError as e:
+            if "没有返回任何逐笔" in str(e):
+                return {"笔数": 0, "说明": "非交易时段或停牌，源方无当日逐笔"}
+            raise
+
+    def _options_check() -> dict:
+        o = opt.option_chain("510050")
+        st = o["stats"]
+        return {"合约": st["contracts"], "PCR(持仓)": st["pcr_oi"],
+                "近月": st["max_pain_month"], "标的价": o["spot"], "源": o["source"]}
+
     checks: list[tuple[str, Any]] = [
         ("日K · 600519", _kline_check),
         ("全市场快照", _snapshot_check),
@@ -236,6 +256,8 @@ def diagnostics():
         ("业绩预告 · 600519", _forecast_check),
         ("行业配置 · 110022", _fund_industry_check),
         ("费率阶梯 · 110022", _fund_fee_check),
+        ("逐笔成交 · 600519", _ticks_check),
+        ("ETF期权 · 510050", _options_check),
     ]
     out = []
     for name, fn in checks:
@@ -668,6 +690,35 @@ def get_quality(symbol: str):
     return {"symbol": code, "market": market, **out, "as_of": _now_bj()}
 
 
+@app.get("/api/stock/{symbol}/ticks")
+def get_ticks(symbol: str, limit: int = Query(400, ge=50, le=3000)):
+    """当日逐笔成交。只有当日 —— 源方隔日清空，这里没有「历史逐笔」。"""
+    code, market = _sym(symbol)
+    try:
+        out = ticks.stock_ticks(code, market, limit)
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+    return {"symbol": code, "market": market, **out, "as_of": _now_bj()}
+
+
+# ============================ 期权 ============================
+
+@app.get("/api/options/underlyings")
+def options_underlyings():
+    """有 ETF 期权的标的清单（写死在代码里，因为这是交易所的产品清单，不是行情）。"""
+    return {"rows": [{"code": k, "name": v} for k, v in opt.UNDERLYINGS.items()]}
+
+
+@app.get("/api/options/chain")
+def options_chain(underlying: str = Query(..., min_length=6, max_length=6)):
+    """ETF 期权 T 型报价 + PCR + 最痛点位。"""
+    try:
+        out = opt.option_chain(underlying)
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+    return {**out, "as_of": _now_bj()}
+
+
 # ============================ 选股 ============================
 
 @app.get("/api/strategies")
@@ -776,6 +827,26 @@ class BacktestBatchReq(BaseModel):
     symbol: str
     strategies: list[str] = Field(default_factory=list, max_length=8)
     params: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    initial_cash: float = Field(100_000.0, gt=0)
+    train_ratio: float = Field(0.7, gt=0.2, lt=0.9)
+    stop_loss_pct: float | None = 0.08
+    take_profit_pct: float | None = 0.25
+    trailing_stop_pct: float | None = None
+    commission_rate: float | None = None
+    slippage_bps: float | None = None
+    bars: int = Field(500, ge=60, le=1000)
+
+
+class BacktestMultiReq(BaseModel):
+    """多标的 × 单策略：同一套参数、同一段区间、同一份成本，看谁最适合这个策略。
+
+    为什么必须对齐区间：各标的上市时间不同，若各跑各的窗口，"收益最高"的那只
+    很可能只是恰好覆盖了一段单边行情。这里取所有标的日期的**交集**再截取，
+    区间对不齐的标的直接标「区间不足」而不是硬跑。
+    """
+    symbols: list[str] = Field(..., min_length=2, max_length=20)
+    strategy: str
+    params: dict[str, Any] = Field(default_factory=dict)
     initial_cash: float = Field(100_000.0, gt=0)
     train_ratio: float = Field(0.7, gt=0.2, lt=0.9)
     stop_loss_pct: float | None = 0.08
@@ -981,6 +1052,115 @@ def backtest_batch(req: BacktestBatchReq):
             "commission_rate": cost.commission_rate,
             "slippage_bps": cost.slippage_bps,
         },
+        "as_of": _now_bj(),
+    }
+
+
+@app.post("/api/backtest/multi")
+def backtest_multi(req: BacktestMultiReq):
+    """多标的 × 单策略：对齐区间后逐个跑，按收益排序。
+
+    三件事必须一起做，否则这张表就是"谁最近涨得好"的假排名：
+    1. **区间取交集** —— 各标的上市/停牌时间不同，窗口不一致就不可比；
+    2. **参数与成本共用一份** —— 每只单独调参等于给每只开小灶；
+    3. **失败不中断** —— 一只取不到不该让另外 19 只白跑，逐只回报错误。
+    """
+    if req.strategy not in STRATEGIES:
+        raise HTTPException(400, f"未知策略: {req.strategy}；可用: {list(STRATEGIES)}")
+
+    base = dict(STRATEGIES[req.strategy].get("params") or {})
+    base.update(req.params or {})
+    try:
+        fn = build(req.strategy, base)
+    except (ValueError, TypeError) as e:
+        raise HTTPException(400, str(e)) from None
+
+    cfg, cost = _bt_cfg(req)
+
+    series: dict[str, tuple[str, str, list[Bar], str]] = {}
+    errors: list[dict] = []
+    for sym in req.symbols:
+        try:
+            code, market = _sym(sym)
+            s = _kline_series(code, market, want=max(req.bars, 500))
+            series[sym] = (code, market, _bars_from_rows(s["rows"]), s["source"])
+        except (SourceError, HTTPException) as e:
+            errors.append({"symbol": sym, "error": f"取不到日K：{e}"})
+
+    if not series:
+        raise HTTPException(502, "所有标的的日K都取不到，无法比较")
+
+    # 公共区间：所有标的都覆盖的那一段。取不到交集时退化成各自窗口，
+    # 但那时必须明确告诉用户「区间不一致，排名仅供参考」。
+    starts = [b[0].date for _, _, b, _ in series.values() if b]
+    ends = [b[-1].date for _, _, b, _ in series.values() if b]
+    common_start, common_end = max(starts), min(ends)
+    aligned = common_start <= common_end
+
+    rows = []
+    for sym, (code, market, bars, src) in series.items():
+        window = [b for b in bars if common_start <= b.date <= common_end] if aligned else bars
+        if len(window) < 60:
+            errors.append({"symbol": sym,
+                           "error": f"公共区间内只有 {len(window)} 根，至少 60 根"})
+            continue
+        try:
+            result = Backtester(code, window, fn, cfg).run()
+        except (ValueError, TypeError) as e:
+            errors.append({"symbol": sym, "error": str(e)})
+            continue
+
+        bench = _benchmark(window)
+        stats = result.stats
+        if stats.get("total_return") is not None and bench["buy_hold_return"] is not None:
+            stats["excess_return"] = round(stats["total_return"] - bench["buy_hold_return"], 4)
+        split_idx = int(len(window) * req.train_ratio)
+        rows.append({
+            "symbol": sym, "code": code, "market": market,
+            "bars": len(window),
+            "range": {"start": window[0].date, "end": window[-1].date},
+            "split_date": window[split_idx].date if split_idx < len(window) else None,
+            "source": src,
+            "stats": stats,
+            "oos_stats": result.oos_stats,
+            "benchmark": bench,
+            "warnings": result.warnings,
+            "lot": {"blocked": result.lot_blocked, "cost": result.min_lot_cost,
+                    "cash": result.lot_cash_needed},
+            "equity": [{"date": p["date"], "equity": p["equity"]}
+                       for p in result.equity_curve],
+        })
+
+    def _rank(x: dict) -> float:
+        tr = (x["stats"] or {}).get("total_return")
+        return tr if tr is not None else float("-inf")
+
+    rows.sort(key=_rank, reverse=True)
+
+    notes = []
+    if not aligned:
+        notes.append("各标的日期没有交集，按各自窗口计算，排名仅供参考")
+    else:
+        notes.append(f"已对齐到 {common_start} ~ {common_end}，所有标的跑同一段")
+    notes.append("同一套参数与成本假设，没有逐只调参")
+
+    return {
+        "strategy": req.strategy,
+        "strategy_name": STRATEGIES[req.strategy]["name"],
+        "params": base,
+        "rows": rows,
+        "errors": errors,
+        "aligned": aligned,
+        "window": {"start": common_start, "end": common_end} if aligned else None,
+        "config": {
+            "initial_cash": req.initial_cash, "train_ratio": req.train_ratio,
+            "stop_loss_pct": req.stop_loss_pct,
+            "take_profit_pct": req.take_profit_pct,
+            "trailing_stop_pct": req.trailing_stop_pct,
+            "commission_rate": cost.commission_rate,
+            "slippage_bps": cost.slippage_bps,
+        },
+        "notes": notes,
         "as_of": _now_bj(),
     }
 
