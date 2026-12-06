@@ -83,8 +83,31 @@ def test_correlation_tail_aligned():
     a = ([0.01, -0.02, 0.03, 0.01, -0.01] * 6)   # 30 个样本，够算出相关系数
     assert ana.correlation(a, a) == pytest.approx(1.0)
     assert ana.correlation(a, [x * -1 for x in a]) == pytest.approx(-1.0)
-    assert ana.correlation([0.01] * 30, [0.02] * 30) is None   # 无波动 → 未定义
     assert ana.correlation(a[:10], a[:10]) is None             # 样本 < 20 → None
+
+
+def test_constant_series_has_undefined_correlation():
+    """🔴 恒定序列的相关系数是**未定义**，必须回 None，不能回 1.0。
+
+    这条用例是被 CI 抓出来的（本地一直绿）。同一个"全 0.01"的序列：
+      - Python 3.12+ 的 `sum()` 用补偿求和 ⇒ 均值精确等于 0.01，方差恰为 0 ⇒ None；
+      - Python 3.11 没有补偿 ⇒ 均值差 1e-17，残差平方和是个**非零**数，
+        cov/√(vx·vy) 恰好约成 1.0 ⇒ "两条都不动的线"被报成"完全正相关"。
+    所以判据不能用"方差绝对等于 0"，只能用**相对量级**。
+
+    ⚠️ 本地是 3.13，光靠 `[0.01]*30` **测不出**这个 bug（补偿求和把残差消干净了）。
+    所以另外用一条"相对波动只有 1e-13"的斜坡序列来复现同一类情形 ——
+    它在任何解释器上都会让"方差绝对等于 0"的判据失效。
+    """
+    assert ana.correlation([0.01] * 30, [0.02] * 30) is None
+    assert ana.correlation([0.1] * 30, [0.2] * 30) is None
+    # 相对波动 1e-13：数学上"有波动"，但在 float64 里这是舍入噪声量级，
+    # 算出来的 1.00 是假精度 —— 必须判为未定义。这一条在 3.13 上也会红（旧实现）。
+    ramp = [0.1 * (1 + 1e-13 * i) for i in range(30)]
+    assert ana.correlation(ramp, ramp) is None
+    # 真实但微小的波动不能被误杀（1e-6 比容忍线高 6 个数量级）
+    wobble = [0.01 + (1e-6 if i % 2 else -1e-6) for i in range(30)]
+    assert ana.correlation(wobble, wobble) == pytest.approx(1.0)
 
 
 # --------------------------------------------------------------- 集中度

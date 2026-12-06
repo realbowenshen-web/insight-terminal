@@ -178,9 +178,29 @@ def correlation(a: Sequence[Num], b: Sequence[Num]) -> Num:
     cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
     vx = sum((x - mx) ** 2 for x in xs)
     vy = sum((y - my) ** 2 for y in ys)
+    # 🔴 方差"等于 0"不能只判 `vx <= 0`：恒定序列（全 0.01）在浮点下算出来的
+    # 均值不精确等于 0.01，残差平方和是个 1e-35 量级的**非零**小数，于是
+    # cov/√(vx·vy) 恰好约成 1.0 —— "两条都不动的线"被报成"完全正相关 1.00"。
+    #
+    # 为什么本地一直是绿的、CI 才红：**Python 3.12 起 `sum()` 对 float 改用
+    # 补偿求和**（Neumaier），残差被消掉；3.11 没有，残差留下来。同一份代码
+    # 两种结果，是解释器差异，不是数据差异 —— 这种 bug 只能靠"相对量级"判，
+    # 不能靠"绝对是否等于 0"判。
     if vx <= 0 or vy <= 0:
         return None
-    return cov / (vx ** 0.5 * vy ** 0.5)
+    sx = (vx / len(xs)) ** 0.5
+    sy = (vy / len(ys)) ** 0.5
+    # 容忍线 = 该序列最大绝对值的 1e-12。为什么是这个量级：
+    #   · 3.11 那条路径的残差只有 ~1e-17（均值误差量级），1e-12 能稳稳兜住；
+    #   · float64 相对精度 ~1e-16，1e-12 已是它的 1e4 倍，不会误杀真实的微小波动；
+    #   · 真实日收益的波动比 1e-12 大好几个数量级（最小也是 1e-4 量级）。
+    if sx <= max((abs(v) for v in xs), default=0.0) * 1e-12:
+        return None
+    if sy <= max((abs(v) for v in ys), default=0.0) * 1e-12:
+        return None
+    r = cov / (vx ** 0.5 * vy ** 0.5)
+    # 归一化后可能因舍入出界（1.0000000000000002），上屏会变成 "1.00" 但排序/比较会出错
+    return max(-1.0, min(1.0, r))
 
 
 def hhi(weights: Sequence[float]) -> Num:

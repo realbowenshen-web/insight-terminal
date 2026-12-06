@@ -167,6 +167,16 @@ TEETH = [
         '        if False:\n            continue',
         ["backend/tests/test_flow.py::test_holders_only_latest_period_and_flags_national_team"],
     ),
+    (
+        "M20", "相关系数只判「方差绝对为 0」（恒定序列被报成 1.00）",
+        "backend/app/analytics.py",
+        "    if sx <= max((abs(v) for v in xs), default=0.0) * 1e-12:\n"
+        "        return None\n"
+        "    if sy <= max((abs(v) for v in ys), default=0.0) * 1e-12:\n"
+        "        return None",
+        "    pass",
+        ["backend/tests/test_analytics.py::test_constant_series_has_undefined_correlation"],
+    ),
 ]
 
 
