@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, type ScanResult } from "../api";
 import { Badge, Chg, Empty, ErrorBox, Loading, Panel } from "../components/ui";
-import { fmt, money, pct } from "../lib/format";
+import { fmt, money, pctPlain } from "../lib/format";
 
 type Form = {
   min_change_pct: string;
@@ -15,6 +15,11 @@ type Form = {
   max_market_cap: string;
   max_pe: string;
   min_main_inflow: string;
+  // 基本面（百分数）
+  min_roe: string;
+  min_revenue_yoy: string;
+  min_profit_yoy: string;
+  min_gross_margin: string;
   industry: string;
   exclude_st: boolean;
   exclude_new: boolean;
@@ -27,6 +32,7 @@ const BLANK: Form = {
   min_change_pct: "", max_change_pct: "", min_price: "", max_price: "",
   min_volume_ratio: "", min_turnover: "", max_turnover: "",
   min_market_cap: "", max_market_cap: "", max_pe: "", min_main_inflow: "",
+  min_roe: "", min_revenue_yoy: "", min_profit_yoy: "", min_gross_margin: "",
   industry: "", exclude_st: true, exclude_new: true,
   confirm_patterns: true, max_candidates: "40", limit: "30",
 };
@@ -60,6 +66,14 @@ const PRESETS: { name: string; desc: string; patch: Partial<Form> }[] = [
     name: "价值低估",
     desc: "PE ≤15，PB 未设限，市值 ≥200 亿",
     patch: { max_pe: "15", min_market_cap: "200", min_change_pct: "" },
+  },
+  {
+    name: "质量成长",
+    desc: "ROE ≥15%，营收增速 ≥10%，毛利率 ≥30%",
+    patch: {
+      min_roe: "15", min_revenue_yoy: "10", min_gross_margin: "30",
+      min_market_cap: "100", min_change_pct: "", max_pe: "",
+    },
   },
 ];
 
@@ -101,6 +115,10 @@ export function ScannerView({ onPick }: { onPick: (code: string) => void }) {
         max_market_cap: num(form.max_market_cap),
         max_pe: num(form.max_pe),
         min_main_inflow: num(form.min_main_inflow),
+        min_roe: num(form.min_roe),
+        min_revenue_yoy: num(form.min_revenue_yoy),
+        min_profit_yoy: num(form.min_profit_yoy),
+        min_gross_margin: num(form.min_gross_margin),
         industry: form.industry.trim() || null,
         exclude_st: form.exclude_st,
         exclude_new: form.exclude_new,
@@ -188,6 +206,18 @@ export function ScannerView({ onPick }: { onPick: (code: string) => void }) {
           <label>主力净流入下限 万<input value={form.min_main_inflow} placeholder="如 1000"
             onChange={(e) => set("min_main_inflow", e.target.value)} /></label>
 
+          <label>ROE 下限 %<input value={form.min_roe} placeholder="如 15"
+            onChange={(e) => set("min_roe", e.target.value)} /></label>
+
+          <label>营收同比下限 %<input value={form.min_revenue_yoy} placeholder="如 10"
+            onChange={(e) => set("min_revenue_yoy", e.target.value)} /></label>
+
+          <label>净利同比下限 %<input value={form.min_profit_yoy} placeholder="如 10"
+            onChange={(e) => set("min_profit_yoy", e.target.value)} /></label>
+
+          <label>毛利率下限 %<input value={form.min_gross_margin} placeholder="如 30"
+            onChange={(e) => set("min_gross_margin", e.target.value)} /></label>
+
           <label>行业包含<input value={form.industry} placeholder="如 半导体"
             onChange={(e) => set("industry", e.target.value)} /></label>
 
@@ -232,6 +262,8 @@ export function ScannerView({ onPick }: { onPick: (code: string) => void }) {
             <span className="muted">
               耗时 {(result.cost_ms.total / 1000).toFixed(2)}s
               （快照 {(result.cost_ms.fetch_all / 1000).toFixed(2)}s /
+              {result.cost_ms.fundamentals > 0
+                ? ` 财报 ${(result.cost_ms.fundamentals / 1000).toFixed(2)}s /` : ""}
               筛选 {(result.cost_ms.filter / 1000).toFixed(2)}s /
               形态 {(result.cost_ms.patterns / 1000).toFixed(2)}s）
             </span>
@@ -256,10 +288,12 @@ export function ScannerView({ onPick }: { onPick: (code: string) => void }) {
                   : " 放宽条件再试。"}
               </Empty>
             ) : (
+              <div className="scroll-x">
               <table className="tbl">
                 <thead>
                   <tr>
                     <th>股票</th><th>现价</th><th>涨幅</th><th>得分</th>
+                    <th>ROE</th><th>营收同比</th><th>毛利</th>
                     <th>形态</th><th>行业</th><th>换手</th>
                     <th>量比</th><th>主力净流入</th>
                   </tr>
@@ -275,6 +309,15 @@ export function ScannerView({ onPick }: { onPick: (code: string) => void }) {
                       <td><Chg value={r.change_pct} /></td>
                       <td>
                         <span className={`score s${Math.min(5, r.score)}`}>{r.score}</span>
+                      </td>
+                      {/* 基本面原样上屏：按 ROE≥15 筛出来却看不到 ROE，
+                          用户没法判断这条命中是真的还是碰巧 */}
+                      <td className="num">
+                        {pctPlain(r.detail.roe_pct as number | null, 1)}
+                      </td>
+                      <td><Chg value={r.detail.revenue_yoy_pct as number | null} /></td>
+                      <td className="num muted">
+                        {pctPlain(r.detail.gross_margin_pct as number | null, 1)}
                       </td>
                       <td>
                         <div className="chips">
@@ -295,6 +338,7 @@ export function ScannerView({ onPick }: { onPick: (code: string) => void }) {
                   ))}
                 </tbody>
               </table>
+              </div>
             )}
           </Panel>
         </>
@@ -309,6 +353,7 @@ export function ScannerView({ onPick }: { onPick: (code: string) => void }) {
 
       <div className="muted tiny">
         关键口径：涨跌幅为当日 %；市值单位亿元；主力净流入单位万元；
+        ROE / 增速 / 毛利率本身就是百分数（15 即 15%），财报为**年初至今累计**口径；
         形态评分排除「RSI超买 / 触上轨」这类风险项。
         {result ? ` 快照源 ${result.diagnostics.snapshot.source ?? "—"}。` : ""}
       </div>

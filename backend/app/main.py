@@ -21,6 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from . import flow
+from . import fundamentals
 from . import funds
 from . import indicators as ind
 from . import portfolio, regime, valuation
@@ -44,7 +45,7 @@ def _type_label(kind: str | None) -> str:
     return _TYPE_LABEL.get(kind or "", kind or "未知")
 
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 BJ = timezone(timedelta(hours=8))
 
 app = FastAPI(title="InsightTerminal", version=VERSION)
@@ -186,6 +187,14 @@ def diagnostics():
         rows, src = sources.fetch_minute("600519", "sh")
         return {"点": len(rows), "源": src}
 
+    def _finance_check() -> dict:
+        """财报自检报报告期与口径 —— 「哪一期」比「有没有数」更重要。"""
+        fin = fundamentals.fetch_indicators("600519", "sh", 1)
+        p = fin["latest"] or {}
+        return {"期": p.get("period"), "营收同比%": p.get("revenue_yoy_pct"),
+                "ROE%": p.get("roe_pct"), "源": fin["source"],
+                "降级": fin["degraded"]}
+
     checks: list[tuple[str, Any]] = [
         ("日K · 600519", _kline_check),
         ("全市场快照", _snapshot_check),
@@ -194,6 +203,7 @@ def diagnostics():
         ("概念板块", lambda: _sectors_check("concept")),
         ("场内基金", _funds_check),
         ("分时 · 600519", _minute_check),
+        ("财报 · 600519", _finance_check),
         ("实时报价 · 600519", lambda: {"价": sources.fetch_quote("600519", "sh")["price"]}),
     ]
     out = []
@@ -548,6 +558,29 @@ def get_minute(symbol: str):
     }
 
 
+@app.get("/api/stock/{symbol}/financials")
+def get_financials(symbol: str, periods: int = Query(9, ge=1, le=20)):
+    """财务主要指标（按报告期，新→旧）。
+
+    指数/场内基金/场外基金没有财报口径：这类请求返回 `applicable=false` 与原因，
+    **不返回空数组** —— 空数组会被前端读成「这家公司连一季报都没出」，
+    而真实含义是「财报这个东西对它不存在」。
+    """
+    code, market = _sym(symbol)
+    ok, why = fundamentals.applicable(code, market)
+    if not ok:
+        return {"symbol": code, "market": market, "applicable": False,
+                "reason": why, "periods": [], "latest": None,
+                "source": None, "degraded": False, "notes": [],
+                "as_of": _now_bj()}
+    try:
+        fin = fundamentals.fetch_indicators(code, market, periods)
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+    return {"symbol": code, "market": market, "applicable": True, "reason": None,
+            **fin, "as_of": _now_bj()}
+
+
 # ============================ 选股 ============================
 
 @app.get("/api/strategies")
@@ -576,6 +609,11 @@ class ScanReq(BaseModel):
     max_pb: float | None = None
     min_main_inflow: float | None = None     # 万元
     industry: str | None = None
+    # ---- 基本面（百分数口径）----
+    min_roe: float | None = None
+    min_revenue_yoy: float | None = None
+    min_profit_yoy: float | None = None
+    min_gross_margin: float | None = None
     exclude_st: bool = True
     exclude_new: bool = True
     confirm_patterns: bool = True

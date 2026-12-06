@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  api, type HolderResult, type MinuteData, type StockDetail, type StockFlow, type StockValuation,
+  api, type Financials, type HolderResult, type MinuteData, type StockDetail,
+  type StockFlow, type StockValuation,
 } from "../api";
 import { CandleChart, IntradayChart } from "../components/Charts";
 import {
@@ -37,6 +38,8 @@ export function StockView({
   const [holdersErr, setHoldersErr] = useState<string | null>(null);
   const [minute, setMinute] = useState<MinuteData | null>(null);
   const [minuteErr, setMinuteErr] = useState<string | null>(null);
+  const [fin, setFin] = useState<Financials | null>(null);
+  const [finErr, setFinErr] = useState<string | null>(null);
 
   const load = useCallback(async (refresh = false) => {
     setLoading(true);
@@ -95,6 +98,21 @@ export function StockView({
         if (alive) setMinute(m);
       } catch (e) {
         if (alive) setMinuteErr(e instanceof Error ? e.message : String(e));
+      }
+    })();
+    return () => { alive = false; };
+  }, [symbol]);
+
+  // 财报另一条源（F10），与行情互不牵连：财报挂了不该让 K 线跟着空
+  useEffect(() => {
+    let alive = true;
+    setFin(null); setFinErr(null);
+    void (async () => {
+      try {
+        const f = await api.financials(symbol);
+        if (alive) setFin(f);
+      } catch (e) {
+        if (alive) setFinErr(e instanceof Error ? e.message : String(e));
       }
     })();
     return () => { alive = false; };
@@ -274,6 +292,65 @@ export function StockView({
             </div>
           </>
         )}
+      </Panel>
+
+      <Panel
+        title="财务（按报告期 · 年初至今累计）"
+        className="span-6"
+        extra={fin?.applicable ? (
+          <span className="muted tiny">
+            {fin.degraded ? "降级口径 · " : ""}
+            {fin.source === "eastmoney-f10" ? "主要指标" : "业绩报表"}
+          </span>
+        ) : null}
+      >
+        {finErr ? <ErrorBox error={finErr} /> : !fin ? <Loading text="正在取财报…" /> :
+          !fin.applicable ? <div className="empty">{fin.reason}</div> :
+          !fin.periods.length ? <div className="empty">该标的没有可用报告期</div> : (
+            <>
+              {fin.degraded ? (
+                <div className="warn-bar tiny mb8">
+                  当前为降级口径（业绩报表）：扣非、资产负债率、单季同比源里没有，
+                  对应格显示「—」。
+                </div>
+              ) : null}
+              <div className="mini-grid" style={{ gridTemplateColumns: "repeat(4, 1fr)" }}>
+                <Stat label="最新报告期" value={fin.latest?.period_label ?? "—"}
+                  hint={fin.latest?.notice_date ? `披露 ${fin.latest.notice_date}` : undefined} />
+                <Stat label="ROE（加权）" value={pctPlain(fin.latest?.roe_pct ?? null)} />
+                <Stat label="毛利率" value={pctPlain(fin.latest?.gross_margin_pct ?? null)} />
+                <Stat label="资产负债率" value={pctPlain(fin.latest?.debt_ratio_pct ?? null)} />
+              </div>
+              <div className="scroll-x mt12">
+                <table className="tbl metric-tbl">
+                  <thead>
+                    <tr>
+                      <th>报告期</th><th>营收</th><th>同比</th>
+                      <th>归母净利</th><th>同比</th>
+                      <th>ROE</th><th>毛利率</th><th>负债率</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {fin.periods.slice(0, 6).map((p) => (
+                      <tr key={`${p.period}-${p.report_type}`}>
+                        <td style={{ textAlign: "left" }}>
+                          {p.period_label ?? p.period ?? "—"}
+                        </td>
+                        <td className="num">{money(p.revenue)}</td>
+                        <td><Chg value={p.revenue_yoy_pct} /></td>
+                        <td className="num">{money(p.net_profit)}</td>
+                        <td><Chg value={p.net_profit_yoy_pct} /></td>
+                        <td className="num">{pctPlain(p.roe_pct)}</td>
+                        <td className="num">{pctPlain(p.gross_margin_pct)}</td>
+                        <td className="num">{pctPlain(p.debt_ratio_pct)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="honest mt8">{fin.notes.join("；")}。近 6 期，新→旧。</div>
+            </>
+          )}
       </Panel>
 
       <Panel title="资金流（近 8 个交易日 · 元）" className="span-6"

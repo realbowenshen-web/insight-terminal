@@ -231,6 +231,39 @@ def main() -> int:
     check("分时", mn, ["points.0.time", "points.0.price", "points.0.volume",
                        "points.0.avg", "source", "date"])
 
+    # ---- 财报（F10 主要指标 → 业绩报表 双端点兜底） ----
+    fin = get("/api/stock/sh600519/financials?periods=6")
+    check("财报", fin, ["applicable", "periods.0.period", "periods.0.period_label",
+                        "periods.0.revenue", "periods.0.revenue_yoy_pct",
+                        "periods.0.net_profit", "periods.0.roe_pct",
+                        "periods.0.gross_margin_pct", "periods.0.debt_ratio_pct",
+                        "periods.0.profit_quality", "latest.roe_pct",
+                        "source", "degraded", "notes"])
+    # 百分数口径的第一道闸：ROE 被乘了 100 倍，这里立刻能看见
+    _roe = (fin.get("latest") or {}).get("roe_pct")
+    if _roe is not None and not -100 < _roe < 100:
+        FAILS.append(f"财报：ROE {_roe} 超出百分数范围，口径可能被乘了 100")
+    # 报告期必须落在季度末 —— 「年初至今累计」这个口径全靠它表达
+    _per = (fin.get("periods") or [{}])[0].get("period") or ""
+    if _per and not _per.endswith(("-03-31", "-06-30", "-09-30", "-12-31")):
+        FAILS.append(f"财报：报告期 {_per} 不是季度末")
+
+    # 基金没有财报口径：必须明说「不适用」，不能回空数组冒充「没出过财报」
+    fe = get("/api/stock/sh510300/financials")
+    if fe.get("applicable") is not False or not fe.get("reason"):
+        FAILS.append("财报：ETF 应回 applicable=false 并给出原因")
+
+    # ---- 选股器的基本面档位 ----
+    sc = post("/api/scan", {"min_roe": 20, "confirm_patterns": False,
+                            "max_candidates": 5, "limit": 5})
+    check("选股.基本面", sc, ["results", "matched_snapshot", "diagnostics.note",
+                              "diagnostics.skipped_conditions",
+                              "cost_ms.fundamentals"])
+    # 财务口径（哪一期）必须写在诊断里，否则用户不知道 ROE 是哪一季的
+    if not any("财务口径" in s for s in
+               (sc.get("diagnostics") or {}).get("skipped_conditions") or []):
+        FAILS.append("选股.基本面：诊断里没有交代财务报告期")
+
     # ---- 回测：单策略 / 横向对比 / 历史 ----
     bt = post("/api/backtest", {"symbol": "600519", "strategy": "ma_cross",
                                 "bars": 300, "initial_cash": 300000})

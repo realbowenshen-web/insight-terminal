@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from . import fundamentals
 from . import indicators as ind
 from . import sources
 
@@ -37,6 +38,23 @@ class Filter:
     industry: str | None = None              # 行业包含
     exclude_st: bool = True                  # 排除 ST/退
     exclude_new: bool = True                 # 排除 N/C 开头（新股）
+    # ---- 基本面。**百分数口径**，与 `fundamentals.PERIOD_KEYS` 同名 ----
+    min_roe: float | None = None             # 加权 ROE 下限 %
+    min_revenue_yoy: float | None = None     # 营收同比下限 %
+    min_profit_yoy: float | None = None      # 归母净利同比下限 %
+    min_gross_margin: float | None = None    # 毛利率下限 %
+
+    @property
+    def needs_fundamentals(self) -> bool:
+        """是否要用全市场财报快照。用不到就别去翻 12 页 —— 那是 2 秒。
+
+        为什么不复用 `apply()` 里的空值判断：那一步只能看到「字段有没有值」，
+        看不到「这次筛选有没有要求」。没有基本面条件却去取财报，等于每次
+        点扫描都白等 2 秒，还会在源限流时把本来能出结果的扫描拖成 502。
+        """
+        return any(v is not None for v in (
+            self.min_roe, self.min_revenue_yoy,
+            self.min_profit_yoy, self.min_gross_margin))
 
     def apply(self, rows: list[dict]) -> tuple[list[dict], list[str]]:
         """返回 (命中行集, 条件诊断)。
@@ -57,6 +75,11 @@ class Filter:
             ("pe", "市盈率", self.min_pe, self.max_pe, 1),
             ("pb", "市净率", None, self.max_pb, 1),
             ("main_inflow", "主力净流入(万)", self.min_main_inflow, None, 1e4),
+            # 基本面：值本身就是百分数，scale=1；缺失由上下两遍逻辑统一处理
+            ("roe_pct", "ROE", self.min_roe, None, 1),
+            ("revenue_yoy_pct", "营收同比", self.min_revenue_yoy, None, 1),
+            ("net_profit_yoy_pct", "净利同比", self.min_profit_yoy, None, 1),
+            ("gross_margin_pct", "毛利率", self.min_gross_margin, None, 1),
         ]
 
         # ---- 第一遍：判断每个条件在当前快照上能不能真的生效 ----
@@ -213,9 +236,27 @@ def scan(criteria: Filter, confirm_patterns: bool = True,
     all_rows = sources.fetch_all_a_shares()
     t1 = time.time()
 
+    # 基本面：只在真要筛时取（12 页 ≈ 2s）。**取不到就报错**，不许退回
+    # 「条件未生效」—— 用户勾了 ROE≥15 却收到全市场，那是把源故障说成
+    # "今天合格的很多"，比空结果更有害。
+    fin_note = None
+    if criteria.needs_fundamentals:
+        perf = fundamentals.fetch_performance_snapshot()
+        hit = fundamentals.attach(all_rows, perf)
+        miss = len(all_rows) - hit
+        fin_note = f"财务口径 {perf['period']}（年初至今累计）：{hit} 只有该期数据"
+        if miss:
+            fin_note += f"，{miss} 只未披露该期财报，按不满足处理"
+        if perf.get("truncated"):
+            fin_note += (f"；源共 {perf['pages']} 页，只翻了前 "
+                         f"{perf['pages_fetched']} 页，结果可能不完整")
+    t1b = time.time()
+
     # 快照层排序：优先主力净流入，其次量比
     all_rows.sort(key=lambda r: (r.get("main_inflow") or 0), reverse=True)
     candidates, skipped = criteria.apply(all_rows)
+    if fin_note:
+        skipped.insert(0, fin_note)
     # 候选池按量比 + 涨幅综合排，取前 N 做形态确认
     candidates.sort(
         key=lambda r: (r.get("volume_ratio") or 0) * 2 + (r.get("change_pct") or 0),
@@ -251,7 +292,13 @@ def scan(criteria: Filter, confirm_patterns: bool = True,
                         "turnover": r.get("turnover"),
                         "volume_ratio": r.get("volume_ratio"),
                         "main_inflow": r.get("main_inflow"),
-                        "market_cap": r.get("market_cap")},
+                        "market_cap": r.get("market_cap"),
+                        # 基本面原样带到结果里：用户按 ROE≥15 筛出来，
+                        # 表里却看不到 ROE，就没法判断这条命中是真的还是碰巧
+                        "roe_pct": r.get("roe_pct"),
+                        "revenue_yoy_pct": r.get("revenue_yoy_pct"),
+                        "net_profit_yoy_pct": r.get("net_profit_yoy_pct"),
+                        "gross_margin_pct": r.get("gross_margin_pct")},
             ))
     t3 = time.time()
 
@@ -282,7 +329,8 @@ def scan(criteria: Filter, confirm_patterns: bool = True,
         },
         "cost_ms": {
             "fetch_all": round((t1 - t0) * 1000),
-            "filter": round((t2 - t1) * 1000),
+            "fundamentals": round((t1b - t1) * 1000),
+            "filter": round((t2 - t1b) * 1000),
             "patterns": round((t3 - t2) * 1000),
             "total": round((t3 - t0) * 1000),
         },

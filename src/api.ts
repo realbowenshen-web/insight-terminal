@@ -753,6 +753,58 @@ export interface DiagnosticCheck {
   detail: Record<string, unknown> | null; error: string | null;
 }
 
+// ---------------- 财务 ----------------
+
+/** 一期财务指标。
+ *
+ * 口径两条：`*_pct` 字段**本身就是百分数**（ROE 24.47 即 24.47%，别再乘 100）；
+ * `revenue` / `net_profit` 单位元，且是**年初至今累计**而非单季。
+ * 单季同比看 `q_*_yoy_pct`。
+ */
+export interface FinPeriod {
+  period: string | null;
+  period_label: string | null;
+  report_type: string | null;
+  notice_date: string | null;
+  revenue: number | null;
+  revenue_yoy_pct: number | null;
+  net_profit: number | null;
+  net_profit_yoy_pct: number | null;
+  net_profit_deduct: number | null;
+  net_profit_deduct_yoy_pct: number | null;
+  roe_pct: number | null;
+  roic_pct: number | null;
+  gross_margin_pct: number | null;
+  net_margin_pct: number | null;
+  debt_ratio_pct: number | null;
+  eps: number | null;
+  bps: number | null;
+  ocfps: number | null;
+  /** 经营现金流 / 净利润（倍） */
+  ocf_to_profit: number | null;
+  /** 上面那个数是「源口径」还是「每股推算」 */
+  ocf_to_profit_basis: string | null;
+  /** 扣非 / 归母（倍） */
+  profit_quality: number | null;
+  q_revenue_yoy_pct: number | null;
+  q_profit_yoy_pct: number | null;
+}
+
+export interface Financials {
+  symbol: string;
+  market: string;
+  /** 指数/基金没有财报口径时为 false，`reason` 说明原因 */
+  applicable: boolean;
+  reason: string | null;
+  periods: FinPeriod[];
+  latest: FinPeriod | null;
+  source: string | null;
+  /** 降级口径（缺扣非/负债率/单季同比） */
+  degraded: boolean;
+  notes: string[];
+  as_of: string;
+}
+
 // ---------------- 接口 ----------------
 
 type Q = Record<string, string | number | boolean | undefined>;
@@ -785,6 +837,10 @@ export const api = {
 
   minute: (symbol: string) =>
     req<MinuteData>(`/api/minute/${encodeURIComponent(symbol)}`),
+
+  financials: (symbol: string, periods = 9) =>
+    req<Financials>(`/api/stock/${encodeURIComponent(symbol)}/financials` +
+      qs({ periods })),
 
   backtest: (body: Record<string, unknown>) =>
     req<BacktestResult>("/api/backtest", {
