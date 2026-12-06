@@ -9,15 +9,16 @@
    源里已经是百分数，再乘 100 会变成 76%。本仓在财报的 ROE 上踩过同款坑。
 3. **3/5/10 日是源方的滚动合计**，不是我们按日累加。停牌、非交易日附近两种
    算法会不等，所以一律读源字段，不自己算。
-4. **两融标的是「不适用」，不是「取不到」。** 非两融标的源返回空集但
-   `success=true`，这时给 `applicable=False`；只有 HTTP/协议失败才抛
-   `SourceError`。把「不适用」报成取数失败，用户会当成网络问题反复刷新。
+4. **两融标的是「不适用」，不是「取不到」。** 非两融标的源返回
+   `success=false` + `message="返回数据为空"`（实测 603999），
+   这时给 `applicable=False`；报表配置写错、HTTP/协议失败才抛 `SourceError`。
+   把「不适用」报成取数失败，用户会当成网络问题反复刷新。
 """
 from __future__ import annotations
 
 from typing import Any
 
-from .sources import SourceError, _get_json, _num
+from .sources import SourceError, _datacenter_rows, _get_json, _num
 
 #: 东财数据中心「个股融资融券明细」。同族的 `RPTA_RZRQ_LSHJ` 是**市场合计**
 #: （regime.py 的两融情绪用它），两张报表不能混用：
@@ -82,11 +83,13 @@ def stock_margin(code: str, market: str, days: int = 20) -> dict:
         "client": "WEB",
     }, "eastmoney_datacenter")
 
-    rows = ((data.get("result") or {}).get("data") or []) if isinstance(data, dict) else []
-    rows = [_row(r) for r in rows if isinstance(r, dict)]
+    rows = _datacenter_rows(data, "eastmoney_datacenter")
+    rows = [_row(r) for r in rows]
     rows = [r for r in rows if r["date"]]
     if not rows:
-        # 空集 ≠ 故障：源对非两融标的就是这么答的（success=true, result 为空）。
+        # 空集 ≠ 故障：源对非两融标的就是这么答的（`success=false` +
+        # 「返回数据为空」）。`_datacenter_rows` 已经把真故障抛出去了，
+        # 能走到这里的空集才是「这只票本来就没有两融」。
         return {
             "code": code, "market": market, "applicable": False,
             "reason": "该标的不是融资融券标的（源方无两融明细）",

@@ -608,6 +608,34 @@ export function FundView({
     }));
   }, [detail]);
 
+  /** 费率面板顶部的三个数字。
+   *
+   * 阶梯表来自费率页（`jjfl_{code}.html`），顶部三个数字原本来自基金详情页的
+   * `fund_sourceRate/fund_Rate`——**两个页面**。同一块面板里并列的两组数字不同源，
+   * 一旦基金公司调过费率而详情页缓存未更新，就会出现「原申购费 1.5%」正上方
+   * 却摆着一张从 1.2% 起跳的阶梯表。所以阶梯在的时候一律以阶梯为准，
+   * 详情页只提供它独有的起购金额。
+   */
+  const feeSummary = useMemo(() => {
+    const first = fees?.applicable ? fees.purchase?.[0] : null;
+    if (first) {
+      const rate = first.rate_pct ?? null;
+      const disc = first.discount_pct ?? null;
+      return {
+        source: rate,
+        current: disc ?? rate,
+        min: detail?.fees?.min_purchase ?? null,
+        fromLadder: true,
+      };
+    }
+    return {
+      source: detail?.fees?.source_rate ?? null,
+      current: detail?.fees?.current_rate ?? null,
+      min: detail?.fees?.min_purchase ?? null,
+      fromLadder: false,
+    };
+  }, [fees, detail]);
+
   const addWatch = async () => {
     if (!fundKey) return;
     try {
@@ -1076,12 +1104,9 @@ export function FundView({
             <Panel title="费率与交易" className="span-6"
               extra={fees?.applicable ? <span className="muted tiny">逐档费率</span> : null}>
               <div className="mini-grid" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
-                <Stat label="原申购费" value={detail.fees?.source_rate === null || detail.fees?.source_rate === undefined
-                  ? "—" : pctPlain(detail.fees.source_rate)} />
-                <Stat label="当前申购费" value={detail.fees?.current_rate === null || detail.fees?.current_rate === undefined
-                  ? "—" : pctPlain(detail.fees.current_rate)} />
-                <Stat label="起购金额" value={detail.fees?.min_purchase === null || detail.fees?.min_purchase === undefined
-                  ? "—" : `¥${fmt(detail.fees.min_purchase, 0)}`} />
+                <Stat label="原申购费" value={feeSummary.source === null ? "—" : pctPlain(feeSummary.source)} />
+                <Stat label="当前申购费" value={feeSummary.current === null ? "—" : pctPlain(feeSummary.current)} />
+                <Stat label="起购金额" value={feeSummary.min === null ? "—" : `¥${fmt(feeSummary.min, 0)}`} />
               </div>
               {detail.quote ? (
                 <div className="muted tiny mt8">
@@ -1107,6 +1132,23 @@ export function FundView({
                           1 万元约 {money(fees.examples.redeem_30d.fee_on_10000)}。</>
                       ) : null}
                     </div>
+                  ) : null}
+
+                  {fees.subscribe.length ? (
+                    <table className="tbl metric-tbl" style={{ marginTop: 8 }}>
+                      <thead><tr><th>认购金额（募集期）</th><th>认购费率</th></tr></thead>
+                      <tbody>
+                        {fees.subscribe.map((r) => (
+                          <tr key={r.label}>
+                            <td>{r.label}</td>
+                            <td className="num">
+                              {r.fixed !== null ? `每笔 ${money(r.fixed)}`
+                                : r.rate_pct === null ? "—" : pctPlain(r.rate_pct)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   ) : null}
 
                   {fees.purchase.length ? (

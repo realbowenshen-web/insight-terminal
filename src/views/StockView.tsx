@@ -448,6 +448,7 @@ export function StockView({
               {qa.period_label ? (
                 <div className="tiny muted mb8">
                   判定口径：{qa.period_label}
+                  {qa.year_ago_period ? `，同比基期 ${qa.year_ago_period}` : ""}
                   {qa.degraded ? "（降级源，含金量类判据不适用）" : ""}
                 </div>
               ) : null}
@@ -629,6 +630,9 @@ export function StockView({
                 融资余额{mg.trend?.fin_balance_change === null ? "" :
                   `近 ${mg.trend?.window} 日${(mg.trend?.fin_balance_change ?? 0) >= 0 ? "增加" : "减少"} ${money(Math.abs(mg.trend?.fin_balance_change ?? 0))}（${pctPlain(mg.trend?.fin_balance_change_pct ?? null)}）`}
                 ；净买入天数 {mg.trend?.net_positive_days ?? "—"} 天 / 净卖出 {mg.trend?.net_negative_days ?? "—"} 天。
+                {mg.returned < mg.requested
+                  ? `只取到 ${mg.returned}/${mg.requested} 个交易日，趋势按已取到的算。`
+                  : ""}
                 {mg.notes?.join("；")}。
               </div>
             </>

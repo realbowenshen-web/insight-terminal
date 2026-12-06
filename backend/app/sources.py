@@ -131,6 +131,31 @@ def _get_json(url: str, params: dict, source: str, **kw: Any) -> dict:
     return data
 
 
+#: 东财数据中心「没有数据」时的原文。它和真故障一样都是 `success=false`，
+#: 只能靠 message 区分 —— 这是实测出来的，不是猜的：
+#: 非两融标的（603999）回 `{"success": false, "message": "返回数据为空"}`，
+#: 而报表名写错回 `{"success": false, "message": "报表配置不存在,RPT_NOT_EXIST"}`。
+_EMPTY_MESSAGES = ("返回数据为空", "暂无数据")
+
+
+def _datacenter_rows(data: dict, source: str) -> list[dict]:
+    """东财数据中心报文 → 行列表，并把「源方拒绝」与「本来就没有」分开。
+
+    🔴 为什么不能只看 `result.data` 是不是空：源对**非两融标的**、**从未发过
+    预告**的公司都回 `success=false` + `返回数据为空`。把它当故障，用户会看到
+    「取数失败」而不是「这只票没有两融」；反过来不校验 `success`，报表配置
+    写错、参数非法也会被静默读成「本来就没有」——两种错都很贵。
+    """
+    if data.get("success") is False:
+        msg = str(data.get("message") or "").strip()
+        if msg not in _EMPTY_MESSAGES:
+            raise SourceError(source, f"数据中心拒绝：{msg or '未给原因'}")
+        return []
+    result = data.get("result") or {}
+    rows = result.get("data") or [] if isinstance(result, dict) else []
+    return [r for r in rows if isinstance(r, dict)]
+
+
 # ---------- 代码解析 / 统一标的模型 ----------
 
 #: 标的类别。**这是全平台的统一口径**，选股、选基、组合、自选、搜索都认它。

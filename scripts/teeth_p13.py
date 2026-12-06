@@ -27,6 +27,7 @@ F = "backend/app/funds.py"
 FT = "backend/tests/test_funds.py::"
 D = "backend/app/fundamentals.py"
 DT = "backend/tests/test_fundamentals.py::"
+S = "backend/app/sources.py"
 
 TEETH = [
     (
@@ -159,6 +160,13 @@ TEETH = [
         '                row["flat"] = True',
         '                row["flat"] = False',
         [FT + "test_flat_fee_row_is_not_a_placeholder"],
+    ),
+    (
+        "K18", "不校验 success（报表配置写错被读成「这只票没有两融」）",
+        S,
+        '    if data.get("success") is False:',
+        "    if False:",
+        [MT + "test_source_rejection_is_not_an_empty_set"],
     ),
 ]
 

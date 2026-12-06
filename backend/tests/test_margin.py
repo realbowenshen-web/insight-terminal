@@ -36,16 +36,34 @@ def test_maps_source_fields_without_rescaling(monkeypatch):
 
 
 def test_empty_result_means_not_a_margin_target(monkeypatch):
-    """非两融标的源返回空集 + success。这是「不适用」，不是 502。
+    """非两融标的源返回 `success=false` + 「返回数据为空」（603999 实测）。
 
-    报成故障，用户会在两融名单外的票上反复点重试，以为网络坏了。
+    这是「不适用」，不是 502。报成故障，用户会在两融名单外的票上反复点重试，
+    以为网络坏了。
     """
     monkeypatch.setattr(margin, "_get_json",
-                        lambda *a, **k: {"result": None, "message": "返回数据为空"})
+                        lambda *a, **k: {"result": None, "success": False,
+                                         "message": "返回数据为空"})
     out = margin.stock_margin("603999", "sh", 20)
     assert out["applicable"] is False
     assert "融资融券标的" in out["reason"]
     assert out["rows"] == [] and out["latest"] is None
+
+
+def test_source_rejection_is_not_an_empty_set(monkeypatch):
+    """🔴 `success=false` 有两种含义，只能靠 message 分。
+
+    报表配置写错也回 `success=false`。不校验就把它读成「这只票没有两融」，
+    等于把源故障伪装成"本来就没有" —— 这正是本仓最忌讳的失败形态。
+    """
+    from app.sources import SourceError
+
+    monkeypatch.setattr(margin, "_get_json",
+                        lambda *a, **k: {"result": None, "success": False,
+                                         "message": "报表配置不存在,RPTA_WEB_RZRQ_GGMX"})
+    with pytest.raises(SourceError) as ei:
+        margin.stock_margin("600519", "sh", 20)
+    assert "报表配置不存在" in str(ei.value)
 
 
 def test_streak_counts_consecutive_days_only():

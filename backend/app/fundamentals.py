@@ -17,7 +17,8 @@ import time
 from datetime import date
 from typing import Any
 
-from .sources import KIND_STOCK, SourceError, _get_json, _num, classify_kind
+from .sources import (KIND_STOCK, SourceError, _datacenter_rows, _get_json, _num,
+                      classify_kind)
 
 #: 东财 F10「主要财务指标」——按报告期，一页 9 期。
 F10_URL = ("https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/"
@@ -218,10 +219,10 @@ def _fetch_datacenter(code: str, market: str, periods: int) -> list[dict]:
         "sortColumns": "REPORTDATE",
         "sortTypes": -1,
     }, "eastmoney")
-    rows = (data.get("result") or {}).get("data") or []
+    rows = _datacenter_rows(data, "eastmoney")
     if not rows:
         raise SourceError("eastmoney", "业绩报表也没有该标的的财务数据")
-    return [_from_datacenter(r) for r in rows if isinstance(r, dict)]
+    return [_from_datacenter(r) for r in rows]
 
 
 def fetch_indicators(code: str, market: str, periods: int = 9) -> dict:
@@ -326,7 +327,7 @@ def _latest_max_period() -> str:
         "sortColumns": "REPORTDATE",
         "sortTypes": -1,
     }, "eastmoney")
-    rows = (data.get("result") or {}).get("data") or []
+    rows = _datacenter_rows(data, "eastmoney")
     if not rows:
         raise SourceError("eastmoney", "业绩报表没有可用报告期")
     return _day(rows[0].get("REPORTDATE")) or ""
@@ -479,8 +480,9 @@ def _dc_rows(report: str, code: str, sort_col: str, size: int) -> list[dict]:
         "source": "WEB",
         "client": "WEB",
     }, "eastmoney_datacenter")
-    rows = ((data.get("result") or {}).get("data") or []) if isinstance(data, dict) else []
-    return [r for r in rows if isinstance(r, dict)]
+    # 空集与真故障必须分开：源对「从未发过预告」的公司回
+    # `success=false` + `返回数据为空`，对报表名写错也回 `success=false`。
+    return _datacenter_rows(data, "eastmoney_datacenter")
 
 
 def _forecast_row(r: dict) -> dict:
