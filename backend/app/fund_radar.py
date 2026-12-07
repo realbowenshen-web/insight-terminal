@@ -139,7 +139,19 @@ def etf_sentiment_cycle(code: str = "510300", days: int = 120) -> dict:
                 if v is not None:
                     flow_map[parts[0]] = round(v / 1e8, 4)  # 亿元
     except Exception as e:
-        flow_error = f"二级资金流暂不可用：{e}"
+        # 备灾兜底：东财 push2his 断连时自动切到新浪资金流
+        try:
+            from . import flow as flow_mod
+            sf = flow_mod.stock_flow(code, days=min(days, 60))
+            for r in sf.get("rows") or []:
+                if r.get("date") and r.get("main") is not None:
+                    flow_map[r["date"]] = round(float(r["main"]) / 1e8, 4)
+            if flow_map:
+                flow_error = "东财资金流断连，已自动切换为新浪兜底数据源"
+            else:
+                flow_error = f"二级资金流暂不可用：{e}"
+        except Exception:
+            flow_error = f"二级资金流暂不可用：{e}"
 
     closes = [r.close for r in krows]
     ma5 = ind.sma(closes, 5)

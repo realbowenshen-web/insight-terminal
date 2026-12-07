@@ -31,7 +31,7 @@ from . import margin, quality
 from . import options as opt
 from . import ticks
 from . import portfolio, regime, valuation
-from . import sources, timing
+from . import sources, timing, value300
 from .backtest import BacktestConfig, Bar, Backtester, CostModel, RiskConfig
 from .db import connect, db_path, migrate
 from .scanner import Filter
@@ -52,7 +52,7 @@ def _type_label(kind: str | None) -> str:
     return _TYPE_LABEL.get(kind or "", kind or "未知")
 
 
-VERSION = "0.11.0"
+VERSION = "0.12.0"
 BJ = timezone(timedelta(hours=8))
 
 @asynccontextmanager
@@ -2127,3 +2127,40 @@ def api_workbench_signals_read():
     finally:
         conn.close()
     return {"ok": True}
+
+
+# ============================ Value300 全量移植 ============================
+
+@app.get("/api/v300/toolbox")
+def api_v300_toolbox():
+    return {"tools": value300.TOOLBOX_13}
+
+
+@app.get("/api/v300/industry-breadth")
+def api_v300_industry_breadth():
+    return value300.industry_breadth()
+
+
+@app.get("/api/v300/lof-arbitrage")
+def api_v300_lof_arbitrage(limit: int = Query(50, ge=10, le=120)):
+    return value300.lof_arbitrage(limit=limit)
+
+
+@app.get("/api/v300/convertible-bonds")
+def api_v300_cb(limit: int = Query(50, ge=10, le=120)):
+    return value300.convertible_bonds(limit=limit)
+
+
+@app.get("/api/v300/macro")
+def api_v300_macro():
+    return value300.macro_overview()
+
+
+@app.get("/api/v300/chains")
+def api_v300_chains():
+    return value300.industry_chains()
+
+
+@app.get("/api/v300/news")
+def api_v300_news(limit: int = Query(30, ge=10, le=80)):
+    return value300.news_feed(limit=limit)

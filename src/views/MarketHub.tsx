@@ -6,6 +6,7 @@ import {
   type LongTermPercentile,
   type SectorRow,
 } from "../api";
+import { InteractiveChart } from "../components/InteractiveChart";
 import { SubTabBar, type TabDef } from "../components/SubTabBar";
 import { Badge, Chg, Empty, ErrorBox, Loading, Panel, Stat } from "../components/ui";
 import { fmt, money, pctPlain } from "../lib/format";
@@ -317,6 +318,19 @@ function EtfCapitalPanel({ onPick, onPickFund }: { onPick: (code: string) => voi
                 } />
               </div>
               {cycle.flow_error ? <div className="warn-bar mb8">{cycle.flow_error}</div> : null}
+              <div className="mb8">
+                <InteractiveChart
+                  title={`${cycle.name} 价格与二级主力资金联动图`}
+                  points={cycle.series.map((r) => ({
+                    date: r.date,
+                    close: r.close,
+                    ma5: r.ma5,
+                    ma20: r.ma20,
+                    ma60: r.ma60,
+                    flow: r.main_net_yi,
+                  }))}
+                />
+              </div>
               <table className="tbl compact">
                 <thead>
                   <tr>

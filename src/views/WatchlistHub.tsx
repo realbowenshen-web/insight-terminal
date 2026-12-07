@@ -6,6 +6,7 @@ import {
   type PremiumFundRow,
   type QuotaBaoResult,
 } from "../api";
+import { ContextMenu, type ContextMenuState } from "../components/ContextMenu";
 import { SubTabBar, type TabDef } from "../components/SubTabBar";
 import { Badge, Chg, Empty, ErrorBox, Loading, Panel, Stat } from "../components/ui";
 import { fmt, money } from "../lib/format";
@@ -528,6 +529,8 @@ export function WatchlistHub({
   onBacktest: (code: string) => void;
   notify: (msg: string, tone?: "ok" | "warn") => void;
 }) {
+  const [menu, setMenu] = useState<ContextMenuState | null>(null);
+
   return (
     <div>
       <SubTabBar
@@ -546,6 +549,21 @@ export function WatchlistHub({
       {activeTab === "active" ? <ActiveFundsPanel onPickFund={onPickFund} notify={notify} /> : null}
       {activeTab === "premium" ? <PremiumRadarPanel onPickFund={onPickFund} /> : null}
       {activeTab === "quota" ? <QuotaBaoPanel onPickFund={onPickFund} notify={notify} /> : null}
+      <ContextMenu
+        menu={menu}
+        onClose={() => setMenu(null)}
+        onAddWatch={async (k, nm) => {
+          try {
+            const r = await api.watchAdd(k);
+            notify(r.already ? `${nm} 已在自选池` : `已将 ${nm} 加入自选池`, "ok");
+          } catch (ex) {
+            notify(ex instanceof Error ? ex.message : String(ex), "warn");
+          }
+        }}
+        onOpenDetail={(m) => { if (m.kind === "fund") onPickFund(m.key); else onPick(m.key); }}
+        onBacktest={onBacktest}
+        onCopy={(c) => { void navigator.clipboard?.writeText(c); notify(`已复制代码 ${c}`, "ok"); }}
+      />
     </div>
   );
 }

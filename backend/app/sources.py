@@ -100,7 +100,22 @@ def _http_get(url: str, params: dict | None = None, **kw: Any):
     单一口子之后，测试只 patch 这一个函数就绝不会漏网。
     """
     kw.setdefault("timeout", TIMEOUT)
-    return _session.get(url, params=params, **kw)
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            call_kw = dict(kw)
+            if attempt > 0:
+                hdrs = dict(call_kw.get("headers") or {})
+                hdrs["Connection"] = "close"
+                call_kw["headers"] = hdrs
+            return _session.get(url, params=params, **call_kw)
+        except (requests.ConnectionError, requests.Timeout) as e:
+            last_exc = e
+            if attempt < 2:
+                time.sleep(0.25 * (attempt + 1))
+                continue
+            raise
+    raise last_exc  # pragma: no cover
 
 
 def _get_json_any(url: str, params: dict, source: str, **kw: Any):

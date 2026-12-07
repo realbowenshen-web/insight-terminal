@@ -863,6 +863,24 @@ export interface SignalLogRow {
   reason: string | null; is_read: boolean;
 }
 
+export interface V300Tool {
+  id: string; name: string; cat: string; desc: string; target: string;
+}
+
+export interface V300MacroCard {
+  id: string; name: string; value: string; date: string; source: string; ok: boolean;
+}
+
+export interface V300ChainCategory {
+  id: string; name: string;
+  etfs: { code: string; name: string }[];
+  stages: { stage: string; stocks: { code: string; name: string }[] }[];
+}
+
+export interface V300NewsItem {
+  id: string; time: string; title: string; summary: string; is_breakfast: boolean;
+}
+
 export interface WorkbenchSummary {
   as_of: string;
   calendar: CalendarStatus;
@@ -1534,4 +1552,13 @@ export const api = {
 
   workbenchReadSignals: () =>
     req<{ ok: boolean }>("/api/workbench/signals/read", { method: "POST" }),
+
+  // ---------------- Value300 全量移植 ----------------
+  v300Toolbox: () => req<{ tools: V300Tool[] }>("/api/v300/toolbox"),
+  v300IndustryBreadth: () => req<{ source: string; degraded: boolean; rows: Record<string, unknown>[]; note: string }>("/api/v300/industry-breadth"),
+  v300LofArbitrage: (limit = 50) => req<{ source: string; degraded: boolean; rows: PremiumFundRow[]; note: string }>("/api/v300/lof-arbitrage" + qs({ limit })),
+  v300ConvertibleBonds: (limit = 50) => req<{ source: string; degraded: boolean; rows: { code: string; name: string; price: number | null; change_pct: number | null; amount: number | null }[]; note?: string; error?: string }>("/api/v300/convertible-bonds" + qs({ limit })),
+  v300Macro: () => req<{ as_of: string; cards: V300MacroCard[] }>("/api/v300/macro"),
+  v300Chains: () => req<{ categories: V300ChainCategory[]; count: number; note: string }>("/api/v300/chains"),
+  v300News: (limit = 30) => req<{ source: string; breakfast: V300NewsItem[]; items: V300NewsItem[]; count: number }>("/api/v300/news" + qs({ limit })),
 };

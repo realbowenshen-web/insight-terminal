@@ -8,17 +8,19 @@ import { MarketHub, type MarketTabId } from "./views/MarketHub";
 import { PortfolioView } from "./views/Portfolio";
 import { StockView } from "./views/StockView";
 import { StrategyHub, type StrategyTabId } from "./views/StrategyHub";
+import { Value300Hub, type Value300TabId } from "./views/Value300Hub";
 import { WatchlistHub, type WatchlistTabId } from "./views/WatchlistHub";
 import { WorkbenchHub, type WorkbenchTabId } from "./views/WorkbenchHub";
 
-/** 对齐洞见财富 App 的 6 大一级主域 + 2 个下钻详情页（不占主导航位）。 */
-type DomainKey = "workbench" | "market" | "watchlist" | "strategy" | "holdings" | "system";
+/** 对齐洞见财富 App 的 6 大一级主域 + 投研资讯域 + 2 个下钻详情页（不占主导航位）。 */
+type DomainKey = "workbench" | "market" | "watchlist" | "v300" | "strategy" | "holdings" | "system";
 type RouteKey = DomainKey | "stock" | "fund";
 
 const NAV: { key: DomainKey; label: string; hint: string; icon: string }[] = [
   { key: "workbench", label: "工作台", hint: "监控 / 信号 / 异动 / 复盘", icon: "M3 3h7v7H3zM14 3h7v4h-7zM14 10h7v11h-7zM3 13h7v8H3z" },
   { key: "market", label: "市场", hint: "当日温度 / 长周期 / 板块 / ETF资金 / 估值 / 黄金坑 / 宏观 / 期权", icon: "M3 17l6-6 4 4 7-7M14 8h7v7" },
   { key: "watchlist", label: "自选", hint: "我的池 / 拐点·趋势·量势·背离 / 选股器 / 活跃榜 / 溢价 / 额度宝", icon: "M12 3l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L12 17l-5.6 3.2 1.3-6.3L3 9.6l6.3-.7z" },
+  { key: "v300", label: "投研·资讯", hint: "13工具箱 / 行业宽度 / LOF套利 / 8类宏观 / 5大产业链 / 财经早餐 / 会员", icon: "M4 5h16M4 12h16M4 19h10" },
   { key: "strategy", label: "策略", hint: "策略池 / A股约束回测 / 择时矩阵", icon: "M3 12a9 9 0 1 1 3 6.7M3 12l4 3M12 7v5l3 2" },
   { key: "holdings", label: "持仓", hint: "持仓评估 / 相关性 / 交易账本 / CSV导入", icon: "M4 7h16v13H4zM8 7V4h8v3M4 12h16" },
   { key: "system", label: "系统", hint: "15项数据源诊断 / 更新 / 口径边界", icon: "M12 8v5m0 3.5v.5M10.3 3.9L2.6 17a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" },
@@ -190,6 +192,7 @@ export default function App() {
   const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTabId>(boot.workbenchTab);
   const [marketTab, setMarketTab] = useState<MarketTabId>(boot.marketTab);
   const [watchlistTab, setWatchlistTab] = useState<WatchlistTabId>(boot.watchlistTab);
+  const [v300Tab, setV300Tab] = useState<Value300TabId>("toolbox");
   const [strategyTab, setStrategyTab] = useState<StrategyTabId>(boot.strategyTab);
   const [legacyRegimeAll, setLegacyRegimeAll] = useState<boolean>(boot.legacyRegimeAll);
 
@@ -245,6 +248,7 @@ export default function App() {
       setLegacyRegimeAll(false);
     }
     if (d === "watchlist" && subTab) setWatchlistTab(subTab as WatchlistTabId);
+    if (d === "v300" && subTab) setV300Tab(subTab as Value300TabId);
     if (d === "strategy" && subTab) setStrategyTab(subTab as StrategyTabId);
     if (d === "workbench" && subTab) setWorkbenchTab(subTab as WorkbenchTabId);
   };
@@ -458,7 +462,7 @@ export default function App() {
               <WorkbenchHub
                 activeTab={workbenchTab}
                 onSelectTab={setWorkbenchTab}
-                onNavigate={(dom, sub) => openDomain(dom as DomainKey, sub)}
+                onNavigate={(dom: string, sub?: string) => openDomain(dom as DomainKey, sub)}
                 onPick={goStock}
                 onPickFund={goFund}
                 notify={notify}
@@ -485,6 +489,18 @@ export default function App() {
               <WatchlistHub
                 activeTab={watchlistTab}
                 onSelectTab={setWatchlistTab}
+                onPick={goStock}
+                onPickFund={goFund}
+                onBacktest={goBacktest}
+                notify={notify}
+              />
+            ) : null}
+
+            {route === "v300" ? (
+              <Value300Hub
+                activeTab={v300Tab}
+                onSelectTab={setV300Tab}
+                onNavigate={(dom: string, sub?: string) => openDomain(dom as DomainKey, sub)}
                 onPick={goStock}
                 onPickFund={goFund}
                 onBacktest={goBacktest}
