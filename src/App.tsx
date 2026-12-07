@@ -1,40 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type SearchHit } from "./api";
-import { ErrorBoundary } from "./components/ui";
+import { api, type CalendarStatus, type SearchHit } from "./api";
+import { Badge, ErrorBoundary } from "./components/ui";
 import { fmt, pct, trendClass } from "./lib/format";
-import { OverviewView } from "./views/Overview";
-import { WatchlistView } from "./views/Watchlist";
-import { StockView } from "./views/StockView";
-import { ScannerView } from "./views/Scanner";
-import { BacktestView } from "./views/Backtest";
-import { TimingView } from "./views/Timing";
 import { DiagnosticsView } from "./views/Diagnostics";
 import { FundView } from "./views/Fund";
+import { MarketHub, type MarketTabId } from "./views/MarketHub";
 import { PortfolioView } from "./views/Portfolio";
-import { FlowView } from "./views/Flow";
-import { ValuationView } from "./views/Valuation";
-import { RegimeView } from "./views/Regime";
-import { OptionsView } from "./views/Options";
+import { StockView } from "./views/StockView";
+import { StrategyHub, type StrategyTabId } from "./views/StrategyHub";
+import { WatchlistHub, type WatchlistTabId } from "./views/WatchlistHub";
+import { WorkbenchHub, type WorkbenchTabId } from "./views/WorkbenchHub";
 
-type ViewKey =
-  | "overview" | "watchlist" | "stock" | "fund" | "portfolio"
-  | "flow" | "valuation" | "regime" | "options" | "scanner" | "backtest" | "timing" | "diag";
+/** 对齐洞见财富 App 的 6 大一级主域 + 2 个下钻详情页（不占主导航位）。 */
+type DomainKey = "workbench" | "market" | "watchlist" | "strategy" | "holdings" | "system";
+type RouteKey = DomainKey | "stock" | "fund";
 
-/** 分组导航：看市场 / 管钱 / 找机会 / 工具 */
-const NAV: { key: ViewKey; label: string; hint: string; icon: string; group?: string }[] = [
-  { key: "overview", label: "市场总览", hint: "指数 / 情绪 / 板块 / 估值", icon: "M3 3h7v7H3zM14 3h7v4h-7zM14 10h7v11h-7zM3 13h7v8H3z", group: "看市场" },
-  { key: "valuation", label: "估值与性价比", hint: "PE 分位 / 股债性价比", icon: "M3 17l6-6 4 4 7-7M14 8h7v7", group: "看市场" },
-  { key: "regime", label: "市场位置", hint: "底部信号 / 股债 / 风格轮动", icon: "M4 18h16M6 18V9m6 9V5m6 13v-6", group: "看市场" },
-  { key: "flow", label: "资金面", hint: "北向 / 龙虎榜 / 大宗 / 调研", icon: "M12 2v20M17 6l-5-4-5 4M7 18l5 4 5-4", group: "看市场" },
-  { key: "options", label: "ETF 期权", hint: "T型报价 / PCR / 最痛点位", icon: "M4 19h16M6 15l4-6 4 4 4-7", group: "看市场" },
-  { key: "watchlist", label: "自选池", hint: "股票 + 基金同池", icon: "M12 3l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L12 17l-5.6 3.2 1.3-6.3L3 9.6l6.3-.7z", group: "管钱" },
-  { key: "portfolio", label: "我的组合", hint: "盈亏 / 集中度 / 相关性", icon: "M4 7h16v13H4zM8 7V4h8v3M4 12h16", group: "管钱" },
-  { key: "fund", label: "基金", hint: "场内 ETF/LOF + 场外", icon: "M3 19h18M6 19V9m5 10V5m5 14v-7", group: "管钱" },
-  { key: "stock", label: "个股详情", hint: "K线 / 指标 / 资金 / 估值", icon: "M4 19V9m4 10V5m4 14v-7m4 7V8m4 11v-4", group: "找机会" },
-  { key: "scanner", label: "选股器", hint: "条件筛选 + 形态确认", icon: "M3 5h18l-7 8v6l-4 2v-8z", group: "找机会" },
-  { key: "backtest", label: "策略回测", hint: "A股约束 + 样本外", icon: "M3 12a9 9 0 1 1 3 6.7M3 12l4 3M12 7v5l3 2", group: "找机会" },
-  { key: "timing", label: "择时", hint: "情绪温度 / 多策略", icon: "M12 21a9 9 0 1 1 9-9M12 12l5-5", group: "找机会" },
-  { key: "diag", label: "诊断", hint: "数据源 / 版本 / 边界", icon: "M12 8v5m0 3.5v.5M10.3 3.9L2.6 17a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z", group: "工具" },
+const NAV: { key: DomainKey; label: string; hint: string; icon: string }[] = [
+  { key: "workbench", label: "工作台", hint: "监控 / 信号 / 异动 / 复盘", icon: "M3 3h7v7H3zM14 3h7v4h-7zM14 10h7v11h-7zM3 13h7v8H3z" },
+  { key: "market", label: "市场", hint: "当日温度 / 长周期 / 板块 / ETF资金 / 估值 / 黄金坑 / 宏观 / 期权", icon: "M3 17l6-6 4 4 7-7M14 8h7v7" },
+  { key: "watchlist", label: "自选", hint: "我的池 / 拐点·趋势·量势·背离 / 选股器 / 活跃榜 / 溢价 / 额度宝", icon: "M12 3l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L12 17l-5.6 3.2 1.3-6.3L3 9.6l6.3-.7z" },
+  { key: "strategy", label: "策略", hint: "策略池 / A股约束回测 / 择时矩阵", icon: "M3 12a9 9 0 1 1 3 6.7M3 12l4 3M12 7v5l3 2" },
+  { key: "holdings", label: "持仓", hint: "持仓评估 / 相关性 / 交易账本 / CSV导入", icon: "M4 7h16v13H4zM8 7V4h8v3M4 12h16" },
+  { key: "system", label: "系统", hint: "15项数据源诊断 / 更新 / 口径边界", icon: "M12 8v5m0 3.5v.5M10.3 3.9L2.6 17a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" },
 ];
 
 function Icon({ d }: { d: string }) {
@@ -46,7 +33,6 @@ function Icon({ d }: { d: string }) {
   );
 }
 
-/** sidecar 启动需要 1~2 秒：轮询直到就绪，超时如实报未就绪，不假装正常。 */
 function useServerHealth() {
   const [health, setHealth] = useState("连接本机服务…");
   const [ready, setReady] = useState(false);
@@ -67,7 +53,7 @@ function useServerHealth() {
         if (!alive) return;
         tries.current += 1;
         if (tries.current >= 20) {
-          setHealth("本机服务未启动（sidecar 未就绪，请到诊断页查看）");
+          setHealth("本机服务未启动（sidecar 未就绪，请到系统页诊断）");
           return;
         }
         setTimeout(tick, 500);
@@ -80,11 +66,6 @@ function useServerHealth() {
   return { health, ready, version };
 }
 
-/** 更新检查：启动后查一次，有新版给出明确按钮，不静默改用户机器。
- *
- * 远端客户的网络到 GitHub 未必通，所以"检查失败"必须说人话并给下一步动作 ——
- * 只把原始异常摆在角落里，用户会以为软件坏了，然后一直用旧版。
- */
 function useUpdater() {
   const [info, setInfo] = useState<{ version: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -103,8 +84,6 @@ function useUpdater() {
       const { getVersion } = await import("@tauri-apps/api/app");
       const cur = await getVersion();
       const upd = await check();
-      // 插件只给 available，不给"差多少"。装的就是最新版却弹"有更新"，
-      // 用户点进去又被告知"已是最新" —— 这种横幅比不弹更糟，所以自己再比一次版本号。
       if (upd?.available && upd.version !== cur) {
         setInfo({ version: upd.version });
         setMsg(null);
@@ -114,8 +93,7 @@ function useUpdater() {
       }
     } catch (e) {
       setInfo(null);
-      setMsg(`连不上更新源（GitHub），自动升级不可用。请联系维护者要新安装包，`
-        + `双击覆盖安装即可，数据不会丢。原始错误：${String(e)}`);
+      setMsg(`连不上更新源（GitHub），自动升级不可用。请联系维护者要新安装包，双击覆盖安装即可，数据不会丢。原始错误：${String(e)}`);
     } finally {
       setBusy(false);
       setChecked(true);
@@ -150,20 +128,71 @@ function useUpdater() {
   return { info, busy, msg, install, checked, recheck: () => void run(true) };
 }
 
+/** 启动路由解析：同时支持新 6 域 `?domain=...&tab=...` 与旧 `?view=...` 兼容。 */
+function parseBootRoute() {
+  const p = new URLSearchParams(window.location.search);
+  const v = p.get("view");
+  const d = p.get("domain") as DomainKey | null;
+  const tab = p.get("tab");
+  let route: RouteKey = "market";
+  let marketTab: MarketTabId = "temperature";
+  let watchlistTab: WatchlistTabId = "pool";
+  let strategyTab: StrategyTabId = "backtest";
+  let workbenchTab: WorkbenchTabId = "monitor";
+  let legacyRegimeAll = false;
+
+  if (d && NAV.some((n) => n.key === d)) {
+    route = d;
+    if (d === "market" && tab) marketTab = tab as MarketTabId;
+    if (d === "watchlist" && tab) watchlistTab = tab as WatchlistTabId;
+    if (d === "strategy" && tab) strategyTab = tab as StrategyTabId;
+    if (d === "workbench" && tab) workbenchTab = tab as WorkbenchTabId;
+  } else if (v) {
+    switch (v) {
+      case "overview": route = "market"; marketTab = "temperature"; break;
+      case "valuation": route = "market"; marketTab = "valuation"; break;
+      case "regime": route = "market"; marketTab = "golden_pit"; legacyRegimeAll = true; break;
+      case "flow": route = "market"; marketTab = "etf_flow"; break;
+      case "options": route = "market"; marketTab = "options"; break;
+      case "watchlist": route = "watchlist"; watchlistTab = "pool"; break;
+      case "scanner": route = "watchlist"; watchlistTab = "scanner"; break;
+      case "backtest": route = "strategy"; strategyTab = "backtest"; break;
+      case "timing": route = "strategy"; strategyTab = "timing"; break;
+      case "portfolio": route = "holdings"; break;
+      case "diag": route = "system"; break;
+      case "stock": route = "stock"; break;
+      case "fund": route = "fund"; break;
+      case "workbench": route = "workbench"; break;
+      default: route = "market"; break;
+    }
+  }
+  return {
+    route,
+    marketTab,
+    watchlistTab,
+    strategyTab,
+    workbenchTab,
+    legacyRegimeAll,
+    symbol: p.get("symbol") || "600519",
+    fund: p.get("fund") || null,
+  };
+}
+
 export default function App() {
   const { health, ready, version } = useServerHealth();
   const { info, busy, msg, install, checked, recheck } = useUpdater();
-  // 支持 ?view=stock&symbol=600519 直达（截图验收 / 排障用）
-  const boot = (() => {
-    const p = new URLSearchParams(window.location.search);
-    const v = p.get("view") as ViewKey | null;
-    return {
-      view: (v && NAV.some((n) => n.key === v) ? v : "overview") as ViewKey,
-      symbol: p.get("symbol") || "600519",
-      fund: p.get("fund") || null,
-    };
-  })();
-  const [view, setView] = useState<ViewKey>(boot.view);
+  const boot = useRef(parseBootRoute()).current;
+
+  const [route, setRoute] = useState<RouteKey>(boot.route);
+  const [lastDomain, setLastDomain] = useState<DomainKey>(
+    boot.route === "stock" || boot.route === "fund" ? "market" : boot.route
+  );
+  const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTabId>(boot.workbenchTab);
+  const [marketTab, setMarketTab] = useState<MarketTabId>(boot.marketTab);
+  const [watchlistTab, setWatchlistTab] = useState<WatchlistTabId>(boot.watchlistTab);
+  const [strategyTab, setStrategyTab] = useState<StrategyTabId>(boot.strategyTab);
+  const [legacyRegimeAll, setLegacyRegimeAll] = useState<boolean>(boot.legacyRegimeAll);
+
   const [symbol, setSymbol] = useState(boot.symbol);
   const [fundKey, setFundKey] = useState<string | null>(boot.fund);
   const [toast, setToast] = useState<{ text: string; tone: "ok" | "warn" } | null>(null);
@@ -174,6 +203,9 @@ export default function App() {
   const [activeHit, setActiveHit] = useState(0);
   const [resolving, setResolving] = useState(false);
   const [appVersion, setAppVersion] = useState<string | null>(null);
+  const [cal, setCal] = useState<CalendarStatus | null>(null);
+  const [showCal, setShowCal] = useState(false);
+  const searchRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!("__TAURI_INTERNALS__" in window)) { setAppVersion("dev"); return; }
@@ -183,27 +215,61 @@ export default function App() {
       .catch(() => setAppVersion(null));
   }, []);
 
+  useEffect(() => {
+    api.marketCalendar().then(setCal).catch(() => {});
+  }, []);
+
+  // 全局 Cmd+K / Ctrl+K 聚焦搜索框
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   const notify = (text: string, tone: "ok" | "warn" = "ok") => {
     setToast({ text, tone });
     window.setTimeout(() => setToast(null), 3200);
   };
 
+  const openDomain = (d: DomainKey, subTab?: string) => {
+    setLastDomain(d);
+    setRoute(d);
+    if (d === "market" && subTab) {
+      setMarketTab(subTab as MarketTabId);
+      setLegacyRegimeAll(false);
+    }
+    if (d === "watchlist" && subTab) setWatchlistTab(subTab as WatchlistTabId);
+    if (d === "strategy" && subTab) setStrategyTab(subTab as StrategyTabId);
+    if (d === "workbench" && subTab) setWorkbenchTab(subTab as WorkbenchTabId);
+  };
+
   const goStock = (code: string) => {
+    if (route !== "stock" && route !== "fund") setLastDomain(route);
     setSymbol(code);
-    setView("stock");
+    setRoute("stock");
     setQ("");
     setHits([]);
     setOpenSearch(false);
   };
 
-  /** 基金与个股是**两个详情页**（一个看净值/经理/持仓，一个看K线/指标/信号），
-   *  但入口只有一个：搜索结果里的 `kind` 决定去哪。用户不必知道这个区别。 */
   const goFund = (key: string) => {
+    if (route !== "stock" && route !== "fund") setLastDomain(route);
     setFundKey(key);
-    setView("fund");
+    setRoute("fund");
     setQ("");
     setHits([]);
     setOpenSearch(false);
+  };
+
+  const goBacktest = (code: string) => {
+    setSymbol(code);
+    openDomain("strategy", "backtest");
   };
 
   const goHit = (h: SearchHit) => {
@@ -211,13 +277,6 @@ export default function App() {
     else goStock(h.key);
   };
 
-  /** 回车提交。
-   *
-   * 6 位数字**不是**股票的同义词：`510300` 是 ETF、`008764` 是场外基金、
-   * `600519` 才是股票。旧版把 6 位一律当股票，搜基金就会撞进个股页，
-   * 个股页拿不到日 K 只能报错——用户看到的就是"搜了没反应"。
-   * 现在先问一次搜索结果，按 `exact` 命中的 `kind` 决定去哪个详情页。
-   */
   const submitSearch = async () => {
     const t = q.trim();
     if (!t) return;
@@ -235,7 +294,6 @@ export default function App() {
           goStock(key);
           return;
         }
-        // 源里没有精确命中：只有一条就认它，多条则把下拉打开让用户自己选。
         if (r.rows.length === 1) { goHit(r.rows[0]); return; }
         if (r.rows.length === 0) {
           notify(`没有找到「${t}」对应的股票、ETF 或基金`, "warn");
@@ -244,22 +302,16 @@ export default function App() {
         setHits(r.rows);
         setOpenSearch(true);
       } catch {
-        // 搜索接口本身失败时按股票打开：个股页会把"取不到"的原因写出来，
-        // 比停在搜索框里什么都不发生要好。
         goStock(t);
       } finally {
         setResolving(false);
       }
       return;
     }
-    // 文字搜索（名称/拼音）：下拉里已经排好序，回车取高亮那一行。
-    // 键盘上下键能改高亮，所以不能固定取 hits[0]——否则用户按了三下↓，
-    // 回车却打开第一行，比不支持键盘还糟。
     if (openSearch && hits[activeHit]) { goHit(hits[activeHit]); return; }
     if (hits[0]) goHit(hits[0]);
   };
 
-  // 搜索防抖：1 个字符起搜，避免每敲一下就拉全市场
   useEffect(() => {
     const t = q.trim();
     if (!t) { setHits([]); return; }
@@ -276,6 +328,8 @@ export default function App() {
     return () => window.clearTimeout(id);
   }, [q]);
 
+  const activeNavKey: DomainKey = route === "stock" || route === "fund" ? lastDomain : route;
+
   return (
     <div className="app">
       <aside className="sidebar">
@@ -288,20 +342,16 @@ export default function App() {
         </div>
 
         <nav className="nav">
-          {NAV.map((n, i) => (
-            <div key={n.key}>
-              {n.group && n.group !== NAV[i - 1]?.group ? (
-                <div className="nav-group">{n.group}</div>
-              ) : null}
-              <button
-                className={view === n.key ? "nav-item active" : "nav-item"}
-                onClick={() => setView(n.key)}
-                title={n.hint}
-              >
-                <Icon d={n.icon} />
-                <span>{n.label}</span>
-              </button>
-            </div>
+          {NAV.map((n) => (
+            <button
+              key={n.key}
+              className={activeNavKey === n.key ? "nav-item active" : "nav-item"}
+              onClick={() => openDomain(n.key)}
+              title={n.hint}
+            >
+              <Icon d={n.icon} />
+              <span>{n.label}</span>
+            </button>
           ))}
         </nav>
 
@@ -318,11 +368,12 @@ export default function App() {
         <header className="topbar">
           <div className="search-wrap">
             <input
+              ref={searchRef}
               className="search"
               value={q}
               placeholder={resolving
                 ? "正在识别代码所属品种…"
-                : "搜股票、ETF、场外基金（600519 / 茅台 / 510300 / 创新药 / of000001）"}
+                : "搜股票 / ETF / 场外基金（⌘K · 600519 / 茅台 / 510300 / of000001）"}
               onChange={(e) => setQ(e.target.value)}
               onFocus={() => hits.length && setOpenSearch(true)}
               onBlur={() => window.setTimeout(() => setOpenSearch(false), 150)}
@@ -334,8 +385,6 @@ export default function App() {
                   setOpenSearch(true);
                   setActiveHit((i) => {
                     const next = e.key === "ArrowDown" ? i + 1 : i - 1;
-                    // 到头回卷：自选池动辄几十条，按到第 40 行再想回第 1 行
-                    // 不该逼用户重新敲一遍搜索词。
                     if (next < 0) return hits.length - 1;
                     if (next >= hits.length) return 0;
                     return next;
@@ -376,6 +425,13 @@ export default function App() {
           </div>
 
           <div className="topbar-right">
+            {cal ? (
+              <button className="cal-pill" onClick={() => setShowCal(true)} title="点击查看 A 股交易日历">
+                <span className={`dot ${cal.is_trading_day ? "ok" : "warn"}`} />
+                <span>{cal.session}</span>
+                <span className="muted">{cal.date.slice(5)} {cal.weekday}</span>
+              </button>
+            ) : null}
             {info ? (
               <button className="btn sm" onClick={install} disabled={busy}>
                 {busy ? "更新中…" : `更新到 v${info.version}`}
@@ -386,71 +442,149 @@ export default function App() {
         </header>
 
         <main className="content">
-          <ErrorBoundary scope={view} resetKey={`${view}:${symbol}:${fundKey ?? ""}`}>
-          {view === "overview" ? (
-            <OverviewView onPick={goStock} onPickFund={goFund}
-              onGoto={(v) => setView(v)} />
+          {route === "stock" || route === "fund" ? (
+            <div className="detail-crumb">
+              <button className="btn ghost sm" onClick={() => setRoute(lastDomain)}>
+                ← 返回{NAV.find((n) => n.key === lastDomain)?.label ?? "主页"}
+              </button>
+              <span className="muted">
+                {route === "stock" ? `个股详情 · ${symbol}` : `基金详情 · ${fundKey ?? "精选"}`}
+              </span>
+            </div>
           ) : null}
-          {view === "watchlist" ? (
-            <WatchlistView onPick={goStock} onPickFund={goFund} notify={notify} />
-          ) : null}
-          {view === "portfolio" ? (
-            <PortfolioView onPick={goStock} onPickFund={goFund} notify={notify} />
-          ) : null}
-          {view === "fund" ? (
-            <FundView fundKey={fundKey} onPickFund={goFund} onPick={goStock} notify={notify} />
-          ) : null}
-          {view === "flow" ? <FlowView onPick={goStock} /> : null}
-          {view === "options" ? <OptionsView onPick={goStock} /> : null}
-          {view === "valuation" ? <ValuationView /> : null}
-          {view === "regime" ? <RegimeView /> : null}
-          {view === "stock" ? (
-            <StockView
-              symbol={symbol}
-              onPick={goStock}
-              onPickFund={goFund}
-              onBacktest={(s) => { setSymbol(s); setView("backtest"); }}
-              notify={notify}
-            />
-          ) : null}
-          {view === "scanner" ? <ScannerView onPick={goStock} /> : null}
-          {view === "backtest" ? <BacktestView symbol={symbol} onPick={goStock} /> : null}
-          {view === "timing" ? <TimingView /> : null}
-          {view === "diag" ? (
-            <DiagnosticsView appVersion={appVersion} updateSlot={
-              <div className="stack" style={{ gap: 8 }}>
-                {info ? (
-                  <div className="note-bar">
-                    发现新版本 v{info.version}
-                    <button className="btn sm" onClick={install} disabled={busy}>
-                      {busy ? "处理中…" : "下载并重启更新"}
+
+          <ErrorBoundary scope={route} resetKey={`${route}:${marketTab}:${watchlistTab}:${strategyTab}:${workbenchTab}:${symbol}:${fundKey ?? ""}`}>
+            {route === "workbench" ? (
+              <WorkbenchHub
+                activeTab={workbenchTab}
+                onSelectTab={setWorkbenchTab}
+                onNavigate={(dom, sub) => openDomain(dom as DomainKey, sub)}
+                onPick={goStock}
+                onPickFund={goFund}
+                notify={notify}
+              />
+            ) : null}
+
+            {route === "market" ? (
+              <MarketHub
+                activeTab={marketTab}
+                onSelectTab={(t) => { setMarketTab(t); setLegacyRegimeAll(false); }}
+                onPick={goStock}
+                onPickFund={goFund}
+                legacyRegimeAll={legacyRegimeAll}
+                onGotoLegacy={(v) => {
+                  if (v === "valuation") openDomain("market", "valuation");
+                  else if (v === "flow") openDomain("market", "etf_flow");
+                  else if (v === "portfolio") openDomain("holdings");
+                  else if (v === "fund") goFund(fundKey ?? "of110022");
+                }}
+              />
+            ) : null}
+
+            {route === "watchlist" ? (
+              <WatchlistHub
+                activeTab={watchlistTab}
+                onSelectTab={setWatchlistTab}
+                onPick={goStock}
+                onPickFund={goFund}
+                onBacktest={goBacktest}
+                notify={notify}
+              />
+            ) : null}
+
+            {route === "strategy" ? (
+              <StrategyHub
+                activeTab={strategyTab}
+                onSelectTab={setStrategyTab}
+                symbol={symbol}
+                onPick={goStock}
+              />
+            ) : null}
+
+            {route === "holdings" ? (
+              <PortfolioView onPick={goStock} onPickFund={goFund} notify={notify} />
+            ) : null}
+
+            {route === "stock" ? (
+              <StockView
+                symbol={symbol}
+                onPick={goStock}
+                onPickFund={goFund}
+                onBacktest={goBacktest}
+                notify={notify}
+              />
+            ) : null}
+
+            {route === "fund" ? (
+              <FundView fundKey={fundKey} onPickFund={goFund} onPick={goStock} notify={notify} />
+            ) : null}
+
+            {route === "system" ? (
+              <DiagnosticsView appVersion={appVersion} updateSlot={
+                <div className="stack" style={{ gap: 8 }}>
+                  {info ? (
+                    <div className="note-bar">
+                      发现新版本 v{info.version}
+                      <button className="btn sm" onClick={install} disabled={busy}>
+                        {busy ? "处理中…" : "下载并重启更新"}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="tiny muted">
+                      {checked ? (msg ?? "已是最新版本。") : "正在检查更新…"}
+                    </div>
+                  )}
+                  <div className="row" style={{ gap: 8 }}>
+                    <button className="btn sm" onClick={recheck} disabled={busy}>
+                      重新检查更新
                     </button>
+                    <span className="tiny muted">
+                      更新源：GitHub Releases（自动升级需要能访问 github.com）
+                    </span>
                   </div>
-                ) : (
                   <div className="tiny muted">
-                    {checked ? (msg ?? "已是最新版本。") : "正在检查更新…"}
+                    若这里一直显示「连不上更新源」：让维护者把新的
+                    <b> InsightTerminal_x.y.z_x64-setup.exe </b>
+                    发过来，双击覆盖安装即可 —— 程序装在用户目录，数据在
+                    <b> %APPDATA%\InsightTerminal </b>，覆盖安装与升级都不会动它。
                   </div>
-                )}
-                <div className="row" style={{ gap: 8 }}>
-                  <button className="btn sm" onClick={recheck} disabled={busy}>
-                    重新检查更新
-                  </button>
-                  <span className="tiny muted">
-                    更新源：GitHub Releases（自动升级需要能访问 github.com）
-                  </span>
                 </div>
-                <div className="tiny muted">
-                  若这里一直显示「连不上更新源」：让维护者把新的
-                  <b> InsightTerminal_x.y.z_x64-setup.exe </b>
-                  发过来，双击覆盖安装即可 —— 程序装在用户目录，数据在
-                  <b> %APPDATA%\InsightTerminal </b>，覆盖安装与升级都不会动它。
-                </div>
-              </div>
-            } />
-          ) : null}
+              } />
+            ) : null}
           </ErrorBoundary>
         </main>
       </div>
+
+      {showCal && cal ? (
+        <div className="modal-mask" onClick={() => setShowCal(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="row between mb8">
+              <b>A 股交易日历（北京墙钟）</b>
+              <button className="btn ghost sm" onClick={() => setShowCal(false)}>关闭</button>
+            </div>
+            <div className="group-summary-bar mb8">
+              <span>{cal.date} {cal.weekday} {cal.time}</span>
+              <Badge tone={cal.is_trading_day ? "info" : "warn"}>{cal.session}</Badge>
+            </div>
+            <div className="tiny muted mb8">{cal.detail}</div>
+            {cal.upcoming_holidays.length ? (
+              <table className="tbl compact">
+                <thead>
+                  <tr><th>休市日期</th><th>节日</th></tr>
+                </thead>
+                <tbody>
+                  {cal.upcoming_holidays.map((h) => (
+                    <tr key={h.date}>
+                      <td className="mono">{h.date}</td>
+                      <td>{h.name}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : <div className="tiny muted">本年度剩余法定休市日已全部结束。</div>}
+          </div>
+        </div>
+      ) : null}
 
       {toast ? <div className={`toast ${toast.tone}`}>{toast.text}</div> : null}
     </div>

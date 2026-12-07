@@ -23,8 +23,8 @@ def test_migrate_creates_tables_and_is_idempotent():
     conn = connect()
     try:
         # 0001 日K/元数据，0002 自选池/回测记录，0003 日K缓存加 market，
-        # 0004 组合持仓，0005 自选池加 market/kind，0006 交易账本 —— 新增迁移必须同步这里
-        assert migrate(conn) == [1, 2, 3, 4, 5, 6]
+        # 0004 组合持仓，0005 自选池加 market/kind，0006 交易账本，0007 App融合 —— 新增迁移必须同步这里
+        assert migrate(conn) == [1, 2, 3, 4, 5, 6, 7]
         assert migrate(conn) == []  # 幂等
         cols = {r[1] for r in conn.execute(
             "PRAGMA table_info('kline_daily')").fetchall()}

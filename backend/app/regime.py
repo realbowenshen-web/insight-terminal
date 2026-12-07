@@ -393,15 +393,84 @@ LIGHTS: list[dict] = [
      "unit": "倍", "rule": "分位 ≤ 20%", "threshold": 0.20},
     {"key": "dividend_spread", "name": "红利股息率溢价", "group": "估值",
      "unit": "%", "rule": "≥ 十年 80% 分位", "threshold": 0.80},
+    {"key": "pcr", "name": "300ETF 期权购沽比", "group": "恐慌",
+     "unit": "", "rule": "购/沽持仓比 < 0.60", "threshold": 0.60},
     {"key": "im_basis", "name": "中证1000 期货贴水", "group": "恐慌",
      "unit": "%", "rule": "贴水 ≥ 三年 90% 分位", "threshold": 0.90},
     {"key": "margin", "name": "两融资金情绪", "group": "恐慌",
      "unit": "%", "rule": "≤ 五年 5% 分位", "threshold": 0.05},
     {"key": "fund_3y", "name": "偏股基金 3 年年化", "group": "亏损",
      "unit": "%", "rule": "< 0", "threshold": 0.0},
+    {"key": "net_new_high", "name": "全市场 52 周净新高", "group": "恐慌",
+     "unit": "%", "rule": "< -30%", "threshold": -30.0},
     {"key": "value_growth", "name": "价值成长比", "group": "恐慌",
      "unit": "", "rule": "≥ 十年 80% 分位", "threshold": 0.80},
 ]
+
+
+def _fetch_net_new_high() -> dict:
+    """全市场 52 周净新高占比：(新高 − 新低) / 有效样本 × 100（%）。
+
+    数据源：TradingView 中国股票扫描器（与洞见财富 App 黄金坑同源）。
+    不可达或返回异常时抛 RegimeError，由调用方如实置 available=False。
+    """
+    import requests
+    url = "https://scanner.tradingview.com/china/scan"
+    payload = {
+        "markets": ["china"],
+        "symbols": {"query": {"types": ["stock"]}},
+        "columns": ["close", "high", "low", "price_52_week_high", "price_52_week_low"],
+        "range": [0, 6000],
+    }
+    try:
+        r = requests.post(
+            url, json=payload,
+            headers={"User-Agent": sources.UA, "Content-Type": "application/json"},
+            timeout=4,
+        )
+    except Exception as e:
+        raise RegimeError(f"52周净新高源不可达：{e}") from None
+    if r.status_code != 200:
+        raise RegimeError(f"52周净新高 HTTP {r.status_code}")
+    data = r.json()
+    rows = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise RegimeError("52周净新高返回空表")
+    new_high = new_low = eligible = 0
+    for item in rows:
+        d = item.get("d") if isinstance(item, dict) else None
+        if not isinstance(d, list) or len(d) < 5:
+            continue
+        close_v, hi_v, lo_v, w52_hi, w52_lo = d[0], d[1], d[2], d[3], d[4]
+        if w52_hi is None or w52_lo is None or w52_hi <= 0 or w52_lo <= 0:
+            continue
+        eligible += 1
+        hi_chk = hi_v if hi_v is not None else close_v
+        lo_chk = lo_v if lo_v is not None else close_v
+        if hi_chk is not None and hi_chk >= w52_hi * 0.999:
+            new_high += 1
+        if lo_chk is not None and lo_chk <= w52_lo * 1.001:
+            new_low += 1
+    if eligible < 500:
+        raise RegimeError(f"52周净新高样本不足（{eligible}）")
+    pct_val = (new_high - new_low) / eligible * 100.0
+    return {
+        "net_pct": round(pct_val, 2),
+        "new_high": new_high,
+        "new_low": new_low,
+        "eligible": eligible,
+    }
+
+
+def _golden_pit_tier(lit: int) -> dict:
+    """对齐洞见财富 App 黄金坑档位（只描述位置，不预测涨跌）。"""
+    if lit >= 6:
+        return {"level": "极度底部区", "tone": "warn", "desc": "多维度同时触及历史极值，高赔率左侧窗口"}
+    if lit >= 4:
+        return {"level": "底部信号聚集", "tone": "warn", "desc": "恐慌与低估共振，可分批布局核心资产"}
+    if lit >= 2:
+        return {"level": "局部偏冷", "tone": "flat", "desc": "部分维度走弱，结构性机会为主"}
+    return {"level": "常态/非底部区", "tone": "flat", "desc": "未见系统性大底特征，按趋势与选股择优"}
 
 
 def bottom_lights() -> dict:
@@ -511,12 +580,54 @@ def bottom_lights() -> dict:
         errors.append(str(e))
         light("value_growth", value=None, percentile=None, available=False, on=False, note="数据源不可用")
 
+    # 7. 300ETF 期权购/沽持仓比（购/沽 < 0.60 亮灯，与 App 口径一致）
+    try:
+        from . import options as opt_mod
+        oc = opt_mod.option_chain("510300")
+        c_oi = oc.get("call_oi") or 0
+        p_oi = oc.get("put_oi") or 0
+        if p_oi <= 0:
+            raise RegimeError("300ETF 期权认沽持仓为 0")
+        cp_ratio = c_oi / p_oi
+        light("pcr", value=round(cp_ratio, 3), percentile=None, available=True,
+              on=bool(cp_ratio < 0.60),
+              note=f"购 {int(c_oi):,} 张 / 沽 {int(p_oi):,} 张 · 购/沽 < 0.60 示恐慌保护盘占优")
+    except Exception as e:
+        errors.append(f"300ETF期权PCR：{e}")
+        light("pcr", value=None, percentile=None, available=False, on=False, note="数据源不可用")
+
+    # 8. 全市场 52 周净新高占比（< -30% 亮灯）
+    try:
+        nh = _fetch_net_new_high()
+        val_nh = nh["net_pct"]
+        light("net_new_high", value=val_nh, percentile=None, available=True,
+              on=bool(val_nh < -30.0),
+              note=f"新高 {nh['new_high']} / 新低 {nh['new_low']}（样本 {nh['eligible']} 只）")
+    except RegimeError as e:
+        errors.append(str(e))
+        light("net_new_high", value=None, percentile=None, available=False, on=False, note="数据源不可用")
+
     avail = [x for x in out if x["available"]]
+    lit_count = sum(1 for x in avail if x["on"])
+    im_light = next((x for x in out if x["key"] == "im_basis"), None)
+    im_deep = bool(im_light and im_light.get("available") and im_light.get("on"))
+    resonance = {
+        "golden_pit_lit": lit_count,
+        "golden_pit_ready": lit_count >= 4,
+        "im_basis_deep": im_deep,
+        "tier": _golden_pit_tier(lit_count),
+        "summary": (
+            f"黄金坑已亮 {lit_count}/{len(avail)} 盏"
+            + (" · 中证1000贴水达极值" if im_deep else "")
+        ),
+    }
     return {
         "lights": out,
-        "lit": sum(1 for x in avail if x["on"]),
+        "lit": lit_count,
         "available": len(avail),
         "total": len(out),
+        "tier": _golden_pit_tier(lit_count),
+        "resonance": resonance,
         "errors": errors,
     }
 
@@ -703,12 +814,110 @@ def style_rotation(start: str = "2016-12-05") -> dict:
     }
 
 
-def position() -> dict:
-    """聚合：底部灯 + 股债性价比 + 风格轮动。"""
-    lights = bottom_lights()
+def equity_bond_fund() -> dict:
+    """沪深300全收益 ÷ 中证偏股基金指数（930950）—— App「宏观择时 · 股债大底」对照口径。"""
+    try:
+        tr = _csi_full("H00300")
+        pf = _csi_full("930950")
+    except RegimeError as e:
+        return {"error": str(e)}
+    common = sorted(set(d for d, _ in tr) & set(d for d, _ in pf))
+    if len(common) < MIN_SAMPLES:
+        return {"error": f"共同交易日仅 {len(common)} 天，不足以计算分位"}
+    tm, pm = dict(tr), dict(pf)
+    base = common[0]
+    t0, p0 = tm[base], pm[base]
+    ratio = [(d, (tm[d] / t0) / (pm[d] / p0)) for d in common]
+    vals = [v for _, v in ratio]
+    cur = vals[-1]
+    q15, q50, q85 = _quantile(vals, 0.15), _quantile(vals, 0.50), _quantile(vals, 0.85)
     return {
-        "as_of": date.today().isoformat(),
-        "lights": lights,
-        "equity_bond": equity_bond(),
-        "style": style_rotation(),
+        "base_date": base,
+        "as_of": common[-1],
+        "ratio": round(cur, 4),
+        "percentile": _percentile(vals, cur),
+        "samples": len(vals),
+        "q15": None if q15 is None else round(q15, 4),
+        "q50": None if q50 is None else round(q50, 4),
+        "q85": None if q85 is None else round(q85, 4),
+        "series": [{"date": d, "value": round(v, 4)} for d, v in ratio[-1200:]],
+        "note": "沪深300全收益（H00300）÷ 中证偏股基金指数（930950），与中证全债口径交叉对照",
     }
+
+
+#: 长周期分位（250日价格位置）核心指数池 —— 对齐 App「市场 · 长周期分位」。
+LONG_TERM_INDICES: list[tuple[str, str, str]] = [
+    ("000001", "sh", "上证指数"),
+    ("399001", "sz", "深证成指"),
+    ("000300", "sh", "沪深300"),
+    ("000905", "sh", "中证500"),
+    ("000852", "sh", "中证1000"),
+    ("399006", "sz", "创业板指"),
+    ("000688", "sh", "科创50"),
+    ("000922", "sh", "中证红利"),
+]
+
+
+def long_term_percentile(window: int = 250) -> dict:
+    """多指数 250 日价格分位横比（与当日情绪温度严格隔离口径）。"""
+    rows = []
+    errors = []
+    for code, mkt, name in LONG_TERM_INDICES:
+        try:
+            krows, src = sources.fetch_kline_daily(code, mkt, limit=max(window + 10, 260))
+            closes = [k.close for k in krows if k.close is not None]
+            if len(closes) < 60:
+                errors.append(f"{name} 样本不足")
+                continue
+            sl = closes[-window:] if len(closes) >= window else closes
+            cur = sl[-1]
+            lo, hi = min(sl), max(sl)
+            pos_pct = round((cur - lo) / (hi - lo) * 100, 1) if hi > lo else None
+            rank_pct = round(sum(1 for x in sl if x <= cur) / len(sl) * 100, 1)
+            ret_250 = round((cur / sl[0] - 1) * 100, 2) if sl[0] else None
+            zone = (
+                "低位区" if (rank_pct is not None and rank_pct <= 25)
+                else "高位区" if (rank_pct is not None and rank_pct >= 75)
+                else "中枢区"
+            )
+            rows.append({
+                "code": code,
+                "market": mkt,
+                "name": name,
+                "close": round(cur, 2),
+                "low": round(lo, 2),
+                "high": round(hi, 2),
+                "pos_pct": pos_pct,
+                "rank_pct": rank_pct,
+                "ret_window_pct": ret_250,
+                "samples": len(sl),
+                "zone": zone,
+                "as_of": krows[-1].date,
+                "source": src,
+            })
+        except Exception as e:
+            errors.append(f"{name}：{e}")
+    return {
+        "window": window,
+        "rows": rows,
+        "errors": errors,
+        "note": f"近 {window} 个交易日收盘价历史分位（非当日情绪温度，二者口径独立）",
+    }
+
+
+def position() -> dict:
+    """聚合：8 盏底部灯 + 股债性价比（双口径）+ 风格轮动（并发拉取，降低冷启动延迟）。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        f_lights = ex.submit(bottom_lights)
+        f_eb = ex.submit(equity_bond)
+        f_ebf = ex.submit(equity_bond_fund)
+        f_st = ex.submit(style_rotation)
+        return {
+            "as_of": date.today().isoformat(),
+            "lights": f_lights.result(),
+            "equity_bond": f_eb.result(),
+            "equity_bond_fund": f_ebf.result(),
+            "style": f_st.result(),
+        }

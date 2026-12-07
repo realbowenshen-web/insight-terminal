@@ -30,7 +30,7 @@ function LightCard({ l }: { l: BottomLight }) {
   );
 }
 
-export function RegimeView() {
+export function RegimeView({ section = "all" }: { section?: "all" | "golden_pit" | "macro" }) {
   const [data, setData] = useState<RegimePosition | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -54,12 +54,19 @@ export function RegimeView() {
   if (err) return <ErrorBox error={err} onRetry={() => void load()} />;
   if (!data) return null;
 
-  const { lights, equity_bond: eb, style: st } = data;
+  const { lights, equity_bond: eb, equity_bond_fund: ebf, style: st } = data;
   const ebPoints = eb.series ?? [];
   const ebBands = [
     { value: eb.q05 as number, label: "5%", tone: "low" as const },
     { value: eb.q15 as number, label: "15%", tone: "low" as const },
     { value: eb.q50 as number, label: "50%", tone: "mid" as const },
+  ].filter((b) => Number.isFinite(b.value));
+
+  const ebfPoints = ebf?.series ?? [];
+  const ebfBands = [
+    { value: ebf?.q15 as number, label: "15%", tone: "low" as const },
+    { value: ebf?.q50 as number, label: "50%", tone: "mid" as const },
+    { value: ebf?.q85 as number, label: "85%", tone: "high" as const },
   ].filter((b) => Number.isFinite(b.value));
 
   const stBands = [
@@ -79,16 +86,16 @@ export function RegimeView() {
         </button>
       </div>
 
+      {section !== "macro" ? (
       <Panel
-        title="底部信号"
+        title="黄金坑 · 8 盏底部信号灯"
         extra={
           <span className="row gap8">
-            <Badge tone={lights.lit >= 3 ? "warn" : ""}>
+            <Badge tone={lights.lit >= 4 ? "warn" : ""}>
               {lights.lit} / {lights.available} 盏亮
             </Badge>
+            {lights.tier ? <Badge tone={lights.tier.tone === "warn" ? "warn" : ""}>{lights.tier.level}</Badge> : null}
             {lights.errors.length ? (
-              // 只说"1 项取数失败"等于没说：用户没法判断这条结论缺了哪块依据。
-              // 把失败的灯名点出来，原始报错放 title 里供排查。
               <span className="muted tiny" title={lights.errors.join("；")}>
                 {lights.lights.filter((l) => !l.available).map((l) => l.name).join("、") || "部分指标"} 取数失败
               </span>
@@ -96,6 +103,13 @@ export function RegimeView() {
           </span>
         }
       >
+        {lights.resonance ? (
+          <div className="group-summary-bar mb8">
+            <b>三线共振旁证：</b>
+            <span>{lights.resonance.summary}</span>
+            {lights.tier ? <span className="muted">· {lights.tier.desc}</span> : null}
+          </div>
+        ) : null}
         <div className="light-grid">
           {lights.lights.map((l) => <LightCard key={l.key} l={l} />)}
         </div>
@@ -105,12 +119,15 @@ export function RegimeView() {
           </div>
         ) : null}
         <div className="muted tiny mt8">
-          每盏灯独立取数，某一项源不可用时只影响该灯，不参与计数。
+          每盏灯独立取数（含 P14 期权链 PCR 与 52 周净新高），某一项源不可用时只影响该灯，不参与亮灯分母。
         </div>
       </Panel>
+      ) : null}
 
+      {section !== "golden_pit" ? (
+      <>
       <Panel
-        title="股债性价比"
+        title="股债性价比（主口径）"
         className="span-6"
         extra={<span className="muted tiny">沪深300全收益 ÷ 中证全债</span>}
       >
@@ -207,6 +224,28 @@ export function RegimeView() {
           下极值 {st.low_triggers?.length ?? 0} 次
         </div>
       </Panel>
+
+      {ebf && !ebf.error && ebfPoints.length ? (
+        <Panel
+          title="宏观对照 · 沪深300全收益 ÷ 偏股基金指数"
+          className="span-12"
+          extra={<span className="muted tiny">对齐洞见财富 App 宏观择时对照口径</span>}
+        >
+          <div className="mini-grid" style={{ gridTemplateColumns: "repeat(4, 1fr)" }}>
+            <Stat label="当前比值" value={fmt(ebf.ratio, 4)} hint={ebf.as_of ? `截至 ${ebf.as_of}` : undefined} />
+            <Stat label="历史分位" value={ebf.percentile == null ? "—" : pctPlain(ebf.percentile * 100, 1)}
+              hint={`${ebf.samples ?? 0} 个交易日`} />
+            <Stat label="15% 分位线" value={fmt(ebf.q15, 4)} />
+            <Stat label="85% 分位线" value={fmt(ebf.q85, 4)} />
+          </div>
+          <div className="mt12">
+            <BandChart points={ebfPoints} bands={ebfBands} height={200} fmtY={(v) => v.toFixed(2)} />
+          </div>
+          <div className="muted tiny mt8">{ebf.note}</div>
+        </Panel>
+      ) : null}
+      </>
+      ) : null}
     </div>
   );
 }

@@ -152,6 +152,7 @@ export interface SectorRow {
   up_count: number | null; down_count: number | null;
   leader: string | null; leader_pct: number | null;
   count?: number | null; amount?: number | null;
+  etfs?: { code: string; name: string }[];
 }
 
 export interface FundRow {
@@ -192,12 +193,31 @@ export interface Block<T> {
   note: string | null;
 }
 
+export interface GreedPart {
+  name: string; score: number | null; weight: number;
+  counted: boolean; evidence: string;
+}
+
+export interface GreedTemp {
+  score: number | null; state: string;
+  counted_parts: number; total_parts: number;
+  title: string; parts: GreedPart[];
+}
+
+export interface CalendarStatus {
+  date: string; time: string; weekday: string;
+  is_trading_day: boolean; session: string; detail: string;
+  upcoming_holidays: { date: string; name: string }[];
+}
+
 export interface Overview {
   as_of: string;
   indices: IndexRow[] | null;
   indices_error: string | null;
   breadth: Breadth | null;
   breadth_error: string | null;
+  greed?: GreedTemp | null;
+  calendar?: CalendarStatus | null;
   gainers: SnapshotRow[] | null;
   losers: SnapshotRow[] | null;
   universe: { total: number; with_change: number } | null;
@@ -373,6 +393,8 @@ export interface WatchRow {
   code: string; market: string; kind: string;
   name: string | null; note: string | null;
   added_at: string; group_name: string;
+  /** 四笔钱标签：活钱 / 稳钱 / 长钱 / 进攻钱 / "" */
+  bucket?: string;
   price: number | null; change_pct: number | null; change: number | null;
   turnover: number | null; volume_ratio: number | null; pe: number | null;
   amount: number | null; main_inflow: number | null;
@@ -701,6 +723,12 @@ export interface BottomLight {
 export interface BottomLights {
   lights: BottomLight[];
   lit: number; available: number; total: number;
+  tier?: { level: string; tone: string; desc: string };
+  resonance?: {
+    golden_pit_lit: number; golden_pit_ready: boolean;
+    im_basis_deep: boolean; summary: string;
+    tier?: { level: string; tone: string; desc: string };
+  };
   errors: string[];
 }
 
@@ -735,11 +763,116 @@ export interface StyleRotation {
   note: string;
 }
 
+export interface EquityBondFund {
+  base_date?: string | null; as_of?: string | null;
+  ratio?: number | null; percentile?: number | null;
+  samples?: number; q15?: number | null; q50?: number | null; q85?: number | null;
+  series?: { date: string; value: number }[];
+  note?: string; error?: string;
+}
+
 export interface RegimePosition {
   as_of: string;
   lights: BottomLights;
   equity_bond: EquityBond;
+  equity_bond_fund?: EquityBondFund;
   style: StyleRotation;
+}
+
+export interface LongTermRow {
+  code: string; market: string; name: string;
+  close: number; low: number; high: number;
+  pos_pct: number | null; rank_pct: number | null;
+  ret_window_pct: number | null; samples: number;
+  zone: string; as_of: string; source: string;
+}
+
+export interface LongTermPercentile {
+  window: number; rows: LongTermRow[]; errors: string[]; note: string;
+}
+
+export interface EtfSentimentCycle {
+  code: string; market: string; name: string; source: string;
+  presets: { code: string; market: string; name: string }[];
+  days: number; sum_5d_yi: number | null; sum_20d_yi: number | null;
+  flow_error: string | null; note: string;
+  series: {
+    date: string; close: number | null; volume: number | null; amount: number | null;
+    ma5: number | null; ma20: number | null; ma60: number | null;
+    main_net_yi: number | null;
+  }[];
+}
+
+export interface EtfShareFlow {
+  bucket: string;
+  rows: {
+    code: string; name: string; price: number | null; change_pct: number | null;
+    amount_yi: number | null; turnover_rate: number | null;
+    main_net_yi: number | null; shares_yi: number | null; scale_yi: number | null;
+  }[];
+  total_scale_yi: number | null; total_main_net_yi: number | null;
+  error: string | null; note: string;
+}
+
+export interface FundScanRow {
+  code: string; market: string; key: string; name: string;
+  price: number | null; change_pct: number | null; amount: number | null;
+  as_of: string; source: string;
+  signal: string; reason: string; score: number;
+  strategy_key: string; ret20_pct: number | null; metric: string;
+  run_days?: number;
+}
+
+export interface FundScanResult {
+  mode: string; scope: string; scanned: number; failed: number;
+  matched: number; returned: number; truncated: boolean;
+  rows: FundScanRow[];
+}
+
+export interface ActiveFundRow {
+  code: string; market: string; key: string; name: string;
+  price: number | null; change_pct: number | null;
+  amount: number | null; turnover_rate: number | null; main_net: number | null;
+}
+
+export interface PremiumFundRow {
+  code: string; market: string; key: string; name: string;
+  price: number | null; iopv: number | null; premium_pct: number | null;
+  change_pct: number | null; amount: number | null; turnover_rate: number | null;
+  basis: string;
+}
+
+export interface QuotaRow {
+  code: string; name: string; region: string;
+  status: "open" | "limited" | "suspended" | "unknown";
+  status_text: string; max_amount: number | null;
+  return_1y: number | null; fetched_at: string;
+}
+
+export interface QuotaBaoResult {
+  snap_date: string; prev_date: string | null;
+  counts: { total: number; limited: number; suspended: number; open: number };
+  changes: { code: string; name: string; region: string; kind: string; detail: string }[];
+  returned: number; rows: QuotaRow[]; note: string;
+}
+
+export interface SignalLogRow {
+  id: number; created_at: string; code: string; market: string;
+  key: string; kind: string | null; name: string | null;
+  strategy: string; action: string; price: number | null;
+  reason: string | null; is_read: boolean;
+}
+
+export interface WorkbenchSummary {
+  as_of: string;
+  calendar: CalendarStatus;
+  breadth: Breadth | null;
+  greed: GreedTemp | null;
+  kpi: {
+    watchlist_count: number; portfolio_count: number;
+    strategy_count: number; unread_signals: number; quota_cached_today: number;
+  };
+  recent_signals: SignalLogRow[];
 }
 
 // ---------------- 资金面 ----------------
@@ -1358,4 +1491,47 @@ export const api = {
   }) => req<DcaResult>("/api/fund/dca", {
     method: "POST", body: JSON.stringify(body),
   }),
+
+  // ---------------- P15 App 融合：市场 / 基金雷达 / 自选增强 / 工作台 ----------------
+  watchPatch: (key: string, body: { group_name?: string; bucket?: string; note?: string }) =>
+    req<{ ok: boolean; key?: string }>(`/api/watchlist/${encodeURIComponent(key)}`, {
+      method: "PATCH", body: JSON.stringify(body),
+    }),
+
+  marketCalendar: () => req<CalendarStatus>("/api/market/calendar"),
+
+  longTermPercentile: (window = 250) =>
+    req<LongTermPercentile>("/api/market/long-term" + qs({ window })),
+
+  etfSentimentCycle: (code = "510300", days = 120) =>
+    req<EtfSentimentCycle>("/api/etf/sentiment-cycle" + qs({ code, days })),
+
+  etfShareFlow: (bucket = "broad") =>
+    req<EtfShareFlow>("/api/etf/share-flow" + qs({ bucket })),
+
+  fundRadarScan: (params: { mode: string; scope?: string; min_run?: number; limit?: number }) =>
+    req<FundScanResult>("/api/funds/radar/scan" + qs(params)),
+
+  fundRadarActive: (sortBy = "amount", limit = 60) =>
+    req<{ sort_by: string; total: number; returned: number; rows: ActiveFundRow[]; source: string }>(
+      "/api/funds/radar/active" + qs({ sort_by: sortBy, limit })),
+
+  fundRadarPremium: (limit = 60) =>
+    req<{ returned: number; total_eligible: number; rows: PremiumFundRow[]; source: string; note: string }>(
+      "/api/funds/radar/premium" + qs({ limit })),
+
+  fundRadarQuota: (params?: { region?: string; status?: string; sort_by?: string; refresh?: boolean; limit?: number }) =>
+    req<QuotaBaoResult>("/api/funds/radar/quota" + qs(params ?? {})),
+
+  workbenchSummary: () => req<WorkbenchSummary>("/api/workbench/summary"),
+
+  workbenchSignals: (limit = 50) =>
+    req<{ rows: SignalLogRow[] }>("/api/workbench/signals" + qs({ limit })),
+
+  workbenchScanSignals: () =>
+    req<{ ok: boolean; scanned: number; generated: number; rows: unknown[] }>(
+      "/api/workbench/signals/scan", { method: "POST" }),
+
+  workbenchReadSignals: () =>
+    req<{ ok: boolean }>("/api/workbench/signals/read", { method: "POST" }),
 };

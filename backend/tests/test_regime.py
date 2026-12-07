@@ -134,7 +134,7 @@ def test_dedupe_keeps_signals_beyond_cooldown():
 
 def test_lights_are_six_and_unique():
     keys = [x["key"] for x in regime.LIGHTS]
-    assert len(keys) == len(set(keys)) == 6
+    assert len(keys) == len(set(keys)) == 8
 
 
 def test_light_threshold_matches_rule_direction():
@@ -142,10 +142,14 @@ def test_light_threshold_matches_rule_direction():
     写反了不会报错，只会让"命中"在错误的一端点亮。"""
     for l in regime.LIGHTS:
         rule = l["rule"]
-        if "≤" in rule or "< 0" in rule:
+        if "分位" in rule and "≤" in rule:
             assert l["threshold"] <= 0.5, l["key"]
-        if "≥" in rule:
+        elif "分位" in rule and "≥" in rule:
             assert l["threshold"] >= 0.5, l["key"]
+        elif l["key"] == "pcr":
+            assert 0 < l["threshold"] < 1.0, l["key"]
+        elif l["key"] == "net_new_high":
+            assert l["threshold"] < 0, l["key"]
 
 
 def test_position_has_three_blocks():

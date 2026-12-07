@@ -43,7 +43,7 @@ function SrcTag({ blk }: { blk: { source: string | null; note: string | null } }
   );
 }
 
-function SectorList({ rows }: { rows: SectorRow[] }) {
+function SectorList({ rows, onPickFund }: { rows: SectorRow[]; onPickFund?: (key: string) => void }) {
   const max = Math.max(1, ...rows.map((r) => Math.abs(r.change_pct ?? 0)));
   return (
     <div className="sector-list">
@@ -51,7 +51,26 @@ function SectorList({ rows }: { rows: SectorRow[] }) {
         const v = r.change_pct ?? 0;
         return (
           <div className="sector-row" key={r.code}>
-            <div className="sector-name" title={r.name}>{r.name}</div>
+            <div className="sector-name" title={r.name}>
+              {r.name}
+              {r.etfs && r.etfs.length && onPickFund ? (
+                <span style={{ marginLeft: 5 }}>
+                  {r.etfs.slice(0, 1).map((e) => (
+                    <button
+                      key={e.code}
+                      className="linkbtn"
+                      title={`打开关联场内 ETF：${e.name}（${e.code}）`}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        onPickFund(`${e.code.startsWith("5") ? "sh" : "sz"}${e.code}`);
+                      }}
+                    >
+                      [{e.name}]
+                    </button>
+                  ))}
+                </span>
+              ) : null}
+            </div>
             <div className="sector-bar">
               <div
                 className={`sector-fill ${v >= 0 ? "up-bg" : "down-bg"}`}
@@ -433,6 +452,38 @@ export function OverviewView({
                 有效报价 {b.breadth.valid} 只（跌超 5% {b.breadth.down_5pct}）
               </span>
             </div>
+
+            {data.greed ? (
+              <div className="mt12" style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+                <div className="row between">
+                  <b style={{ fontSize: 12.5 }}>{data.greed.title}</b>
+                  <span className={`num ${data.greed.score !== null ? tempTone(data.greed.score) : "muted"}`} style={{ fontWeight: 650 }}>
+                    {data.greed.score !== null ? `${data.greed.score.toFixed(1)} · ${data.greed.state}` : "无数据"}
+                  </span>
+                </div>
+                <div className="stack mt8" style={{ gap: 5 }}>
+                  {data.greed.parts.map((p) => (
+                    <div key={p.name} className="row between tiny" style={{ gap: 8 }}>
+                      <span className="muted" style={{ width: 62 }}>{p.name}</span>
+                      <div className="pct-bar-track">
+                        {p.score !== null ? (
+                          <div
+                            className={`pct-bar-fill ${p.score >= 70 ? "high" : p.score <= 30 ? "low" : ""}`}
+                            style={{ width: `${Math.min(100, p.score)}%` }}
+                          />
+                        ) : null}
+                      </div>
+                      <span className="num" style={{ width: 34, textAlign: "right" }}>
+                        {p.score !== null ? p.score.toFixed(0) : "—"}
+                      </span>
+                      <span className="muted" style={{ width: 120, textAlign: "right", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={p.evidence}>
+                        {p.evidence}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
           </>
         ) : (
           <ErrorBox error={data.breadth_error} onRetry={load} />
@@ -447,7 +498,7 @@ export function OverviewView({
           : <span className="muted tiny">按涨跌幅排序</span>}
       >
         {data.sectors_industry ? (
-          <SectorList rows={data.sectors_industry.rows} />
+          <SectorList rows={data.sectors_industry.rows} onPickFund={onPickFund} />
         ) : (
           <ErrorBox error={data.sectors_industry_error} onRetry={load} />
         )}

@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -21,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from . import flow
+from . import fund_radar
 from . import fundamentals
 from . import funds
 from . import indicators as ind
@@ -50,17 +52,11 @@ def _type_label(kind: str | None) -> str:
     return _TYPE_LABEL.get(kind or "", kind or "未知")
 
 
-VERSION = "0.10.1"
+VERSION = "0.11.0"
 BJ = timezone(timedelta(hours=8))
 
-app = FastAPI(title="InsightTerminal", version=VERSION)
-app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
-)
-
-
-@app.on_event("startup")
-def _startup():
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
     conn = connect()
     try:
         done = migrate(conn)
@@ -68,6 +64,13 @@ def _startup():
             print(f"[migrate] applied: {done}")
     finally:
         conn.close()
+    yield
+
+
+app = FastAPI(title="InsightTerminal", version=VERSION, lifespan=_lifespan)
+app.add_middleware(
+    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
+)
 
 
 def _now_bj() -> str:
@@ -318,10 +321,32 @@ def market_overview():
         ("funds", lambda: sources.funds_block(12)),
     ):
         try:
-            out[key] = fn()
+            blk = fn()
+            if key.startswith("sectors_") and isinstance(blk, dict) and isinstance(blk.get("rows"), list):
+                for sr in blk["rows"]:
+                    if isinstance(sr, dict) and sr.get("name"):
+                        sr["etfs"] = fund_radar.sector_etfs_for(sr["name"])
+            out[key] = blk
             out[f"{key}_error"] = None
         except SourceError as e:
             out[key], out[f"{key}_error"] = None, str(e)
+
+    # App 融合：贪婪温度（动态 N/6 分项）+ 交易日历状态
+    val_summary = None
+    try:
+        vi = valuation.all_indices()
+        if isinstance(vi, dict):
+            val_summary = vi.get("summary")
+    except Exception:
+        pass
+    hs300_closes = None
+    try:
+        kr, _ = fetch_kline_daily("000300", "sh", limit=260)
+        hs300_closes = [k.close for k in kr if k.close is not None]
+    except Exception:
+        pass
+    out["greed"] = timing.greed_temperature(out.get("breadth"), val_summary, hs300_closes)
+    out["calendar"] = timing.trading_calendar_status()
 
     info = sources.snapshot_info()
     out["snapshot"] = info
@@ -1216,6 +1241,13 @@ class WatchAdd(BaseModel):
     code: str
     note: str | None = None
     group_name: str = "默认"
+    bucket: str = ""
+
+
+class WatchPatch(BaseModel):
+    group_name: str | None = None
+    bucket: str | None = None
+    note: str | None = None
 
 
 @app.get("/api/watchlist")
@@ -1228,7 +1260,7 @@ def watchlist_get():
     conn = connect()
     try:
         recs = conn.execute(
-            "SELECT code, market, kind, name, note, added_at, group_name "
+            "SELECT code, market, kind, name, note, added_at, group_name, bucket "
             "FROM watchlist ORDER BY added_at"
         ).fetchall()
     finally:
@@ -1244,14 +1276,12 @@ def watchlist_get():
             q = sources.fetch_quotes([f"{m}{c}" for c, m in exch])
             quotes = {r["code"]: r for r in q["rows"]}
             missing = q["missing"]
-            # 走了兜底源就必须说出来：量比/换手/PE 那几列这时是空的，
-            # 不解释的话用户会以为是股票本身没有这些数据。
             quote_note = q.get("note")
         except SourceError as e:
             quote_error = str(e)
 
     rows = []
-    for code, market, kind, name, note, added_at, group in recs:
+    for code, market, kind, name, note, added_at, group, bucket in recs:
         market = market or "sh"
         kind = kind if kind and kind != "stock" else sources.classify_kind(code, market)
         key = f"{market}{code}"
@@ -1268,7 +1298,8 @@ def watchlist_get():
             rows.append({
                 "key": key, "code": code, "market": market, "kind": kind,
                 "name": name, "note": note, "added_at": added_at,
-                "group_name": group, "price": price, "change_pct": chg,
+                "group_name": group or "默认", "bucket": bucket or "",
+                "price": price, "change_pct": chg,
                 "change": None, "turnover": None, "volume_ratio": None,
                 "pe": None, "amount": None, "main_inflow": None,
                 "price_label": "净值", "quoted": live,
@@ -1278,7 +1309,8 @@ def watchlist_get():
         rows.append({
             "key": key, "code": code, "market": market, "kind": kind,
             "name": name or q.get("name"), "note": note, "added_at": added_at,
-            "group_name": group, "price": q.get("price"),
+            "group_name": group or "默认", "bucket": bucket or "",
+            "price": q.get("price"),
             "change_pct": q.get("change_pct"), "change": q.get("change"),
             "turnover": q.get("turnover"), "volume_ratio": q.get("volume_ratio"),
             "pe": q.get("pe"), "amount": q.get("amount"),
@@ -1325,14 +1357,48 @@ def watchlist_add(req: WatchAdd):
             return {"ok": True, "key": inst.key, "code": inst.code,
                     "market": inst.market, "already": True}
         conn.execute(
-            "INSERT INTO watchlist (code, market, kind, name, note, added_at, group_name)"
-            " VALUES (?,?,?,?,?,?,?)",
-            [inst.code, inst.market, kind, name, req.note, _now_bj(), req.group_name],
+            "INSERT INTO watchlist (code, market, kind, name, note, added_at, group_name, bucket)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            [inst.code, inst.market, kind, name, req.note, _now_bj(), req.group_name, req.bucket],
         )
     finally:
         conn.close()
     return {"ok": True, "key": inst.key, "code": inst.code, "market": inst.market,
             "kind": kind, "name": name, "already": False}
+
+
+@app.patch("/api/watchlist/{key}")
+def watchlist_patch(key: str, req: WatchPatch):
+    """更新自选标的分组 / 四笔钱标签 / 备注。"""
+    try:
+        inst = sources.parse_instrument(key)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    sets = []
+    params: list[Any] = []
+    if req.group_name is not None:
+        sets.append("group_name=?")
+        params.append(req.group_name.strip() or "默认")
+    if req.bucket is not None:
+        sets.append("bucket=?")
+        params.append(req.bucket.strip())
+    if req.note is not None:
+        sets.append("note=?")
+        params.append(req.note)
+    if not sets:
+        return {"ok": True, "updated": 0}
+    params.extend([inst.code, inst.market])
+    conn = connect()
+    try:
+        n = conn.execute(
+            f"UPDATE watchlist SET {', '.join(sets)} WHERE code=? AND market=?",
+            params,
+        ).rowcount
+    finally:
+        conn.close()
+    if not n:
+        raise HTTPException(404, f"{key} 不在自选池中")
+    return {"ok": True, "key": inst.key}
 
 
 @app.delete("/api/watchlist/{key}")
@@ -1848,4 +1914,216 @@ def fund_dca(req: DcaReq):
 def funds_cache_clear():
     """清空基金详情缓存（换了数据口径或怀疑脏数据时用）。"""
     funds.clear_cache()
+    return {"ok": True}
+
+
+# ============================ P15 App 融合：市场 / 基金雷达 / 工作台 ============================
+
+@app.get("/api/market/calendar")
+def api_market_calendar():
+    """A 股交易日历与当前开闭市状态。"""
+    return timing.trading_calendar_status()
+
+
+@app.get("/api/market/long-term")
+def api_market_long_term(window: int = Query(250, ge=60, le=500)):
+    """长周期分位：主要宽基/红利指数近 N 日价格位置横比。"""
+    return regime.long_term_percentile(window=window)
+
+
+@app.get("/api/etf/sentiment-cycle")
+def api_etf_sentiment_cycle(code: str = Query("510300"), days: int = Query(120, ge=30, le=360)):
+    """ETF 情绪周期（二级市场价格 + 主力资金流同轴对齐）。"""
+    try:
+        return fund_radar.etf_sentiment_cycle(code=code, days=days)
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+
+
+@app.get("/api/etf/share-flow")
+def api_etf_share_flow(bucket: str = Query("broad")):
+    """ETF 一级市场规模与份额概览（宽基 / 汇金观察篮子）。"""
+    return fund_radar.etf_share_flow(bucket=bucket)
+
+
+@app.get("/api/funds/radar/scan")
+def api_funds_radar_scan(
+    mode: str = Query("inflection"),
+    scope: str = Query("etf_active"),
+    min_run: int | None = Query(None, ge=1, le=10),
+    limit: int = Query(40, ge=5, le=100),
+):
+    """四大基金技术扫描：inflection（拐点）/ trend（趋势）/ volume（量势）/ macd（背离）。"""
+    wl_items = None
+    if scope == "watchlist":
+        conn = connect()
+        try:
+            recs = conn.execute("SELECT code, market, name FROM watchlist").fetchall()
+            wl_items = [{"code": r[0], "market": r[1], "name": r[2]} for r in recs]
+        finally:
+            conn.close()
+    try:
+        return fund_radar.scan_funds(
+            mode=mode, scope=scope, min_run=min_run, limit=limit, watchlist_items=wl_items
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+
+
+@app.get("/api/funds/radar/active")
+def api_funds_radar_active(
+    sort_by: str = Query("amount"),
+    limit: int = Query(60, ge=10, le=150),
+):
+    """场内基金活跃榜。"""
+    try:
+        return fund_radar.active_funds(sort_by=sort_by, limit=limit)
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+
+
+@app.get("/api/funds/radar/premium")
+def api_funds_radar_premium(limit: int = Query(60, ge=10, le=120)):
+    """场内基金溢价机会（ETF/LOF/QDII 折溢价雷达）。"""
+    try:
+        return fund_radar.premium_radar(limit=limit)
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+
+
+@app.get("/api/funds/radar/quota")
+def api_funds_radar_quota(
+    region: str | None = Query(None),
+    status: str | None = Query(None),
+    sort_by: str = Query("quota_asc"),
+    refresh: bool = Query(False),
+    limit: int = Query(80, ge=20, le=120),
+):
+    """额度宝：全量 QDII 单日申购额度监控 + 本地快照异动提醒。"""
+    conn = connect()
+    try:
+        return fund_radar.quota_bao(
+            conn, region=region, status=status, sort_by=sort_by,
+            refresh=refresh, limit=limit,
+        )
+    except SourceError as e:
+        raise HTTPException(502, str(e)) from None
+    finally:
+        conn.close()
+
+
+@app.get("/api/workbench/summary")
+def api_workbench_summary():
+    """工作台聚合驾驶舱：交易日历 + 双温度 + 自选/持仓/策略计数 + 未读信号 + 额度异动。"""
+    cal = timing.trading_calendar_status()
+    conn = connect()
+    try:
+        wl_count = conn.execute("SELECT count(*) FROM watchlist").fetchone()[0]
+        pos_count = conn.execute("SELECT count(*) FROM portfolio").fetchone()[0]
+        unread_signals = conn.execute("SELECT count(*) FROM signal_log WHERE is_read = 0").fetchone()[0]
+        recent_signals = conn.execute(
+            "SELECT id, created_at, code, market, kind, name, strategy, action, price, reason, is_read "
+            "FROM signal_log ORDER BY id DESC LIMIT 15"
+        ).fetchall()
+        today = datetime.now(BJ).strftime("%Y-%m-%d")
+        quota_cached = conn.execute(
+            "SELECT count(*) FROM quota_snapshots WHERE snap_date = ?", [today]
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+    breadth = None
+    greed = None
+    try:
+        rows = sources.fetch_all_a_shares()
+        breadth = timing.breadth_from_rows(rows)
+        greed = timing.greed_temperature(breadth)
+    except Exception:
+        pass
+
+    return {
+        "as_of": _now_bj(),
+        "calendar": cal,
+        "breadth": breadth,
+        "greed": greed,
+        "kpi": {
+            "watchlist_count": wl_count,
+            "portfolio_count": pos_count,
+            "strategy_count": len(STRATEGIES),
+            "unread_signals": unread_signals,
+            "quota_cached_today": quota_cached,
+        },
+        "recent_signals": [
+            {
+                "id": r[0], "created_at": r[1], "code": r[2], "market": r[3],
+                "key": f"{r[3]}{r[2]}", "kind": r[4], "name": r[5],
+                "strategy": r[6], "action": r[7], "price": r[8],
+                "reason": r[9], "is_read": bool(r[10]),
+            }
+            for r in recent_signals
+        ],
+    }
+
+
+@app.get("/api/workbench/signals")
+def api_workbench_signals(limit: int = Query(50, ge=10, le=200)):
+    """工作台信号历史流。"""
+    conn = connect()
+    try:
+        recs = conn.execute(
+            "SELECT id, created_at, code, market, kind, name, strategy, action, price, reason, is_read "
+            "FROM signal_log ORDER BY id DESC LIMIT ?",
+            [limit],
+        ).fetchall()
+    finally:
+        conn.close()
+    return {
+        "rows": [
+            {
+                "id": r[0], "created_at": r[1], "code": r[2], "market": r[3],
+                "key": f"{r[3]}{r[2]}", "kind": r[4], "name": r[5],
+                "strategy": r[6], "action": r[7], "price": r[8],
+                "reason": r[9], "is_read": bool(r[10]),
+            }
+            for r in recs
+        ]
+    }
+
+
+@app.post("/api/workbench/signals/scan")
+def api_workbench_signals_scan():
+    """扫描自选池内标的，命中拐点/趋势/量势/MACD 信号后写入信号日志。"""
+    conn = connect()
+    try:
+        recs = conn.execute("SELECT code, market, kind, name FROM watchlist").fetchall()
+        wl = [{"code": r[0], "market": r[1], "kind": r[2], "name": r[3]} for r in recs]
+        max_id_row = conn.execute("SELECT coalesce(max(id), 0) FROM signal_log").fetchone()
+        next_id = int(max_id_row[0]) + 1
+        created = []
+        now_s = _now_bj()
+        for mode, label in (("inflection", "拐点"), ("trend", "趋势"), ("macd", "MACD背离")):
+            res = fund_radar.scan_funds(mode=mode, scope="watchlist", watchlist_items=wl, limit=30)
+            for hit in res.get("rows") or []:
+                conn.execute(
+                    "INSERT INTO signal_log VALUES (?,?,?,?,?,?,?,?,?,?,0)",
+                    [next_id, now_s, hit["code"], hit["market"], "etf",
+                     hit["name"], label, hit["signal"], hit.get("price"), hit.get("reason")],
+                )
+                created.append({"id": next_id, **hit, "strategy": label})
+                next_id += 1
+    finally:
+        conn.close()
+    return {"ok": True, "scanned": len(wl), "generated": len(created), "rows": created}
+
+
+@app.post("/api/workbench/signals/read")
+def api_workbench_signals_read():
+    """将全部信号标记为已读。"""
+    conn = connect()
+    try:
+        conn.execute("UPDATE signal_log SET is_read = 1 WHERE is_read = 0")
+    finally:
+        conn.close()
     return {"ok": True}
