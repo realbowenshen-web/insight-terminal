@@ -864,17 +864,12 @@ export interface SignalLogRow {
 }
 
 export interface V300Tool {
-  id: string; name: string; cat: string; desc: string; target: string;
+  id: string; name: string; cat: string; desc: string;
 }
 
-export interface V300MacroCard {
-  id: string; name: string; value: string; date: string; source: string; ok: boolean;
-}
-
-export interface V300ChainCategory {
-  id: string; name: string;
-  etfs: { code: string; name: string }[];
-  stages: { stage: string; stocks: { code: string; name: string }[] }[];
+export interface V300ChainGroup {
+  phase: string; label: string;
+  chains: { id: number; name: string; industry_group?: string; description?: string }[];
 }
 
 export interface V300NewsItem {
@@ -1555,10 +1550,55 @@ export const api = {
 
   // ---------------- Value300 全量移植 ----------------
   v300Toolbox: () => req<{ tools: V300Tool[] }>("/api/v300/toolbox"),
-  v300IndustryBreadth: () => req<{ source: string; degraded: boolean; rows: Record<string, unknown>[]; note: string }>("/api/v300/industry-breadth"),
-  v300LofArbitrage: (limit = 50) => req<{ source: string; degraded: boolean; rows: PremiumFundRow[]; note: string }>("/api/v300/lof-arbitrage" + qs({ limit })),
-  v300ConvertibleBonds: (limit = 50) => req<{ source: string; degraded: boolean; rows: { code: string; name: string; price: number | null; change_pct: number | null; amount: number | null }[]; note?: string; error?: string }>("/api/v300/convertible-bonds" + qs({ limit })),
-  v300Macro: () => req<{ as_of: string; cards: V300MacroCard[] }>("/api/v300/macro"),
-  v300Chains: () => req<{ categories: V300ChainCategory[]; count: number; note: string }>("/api/v300/chains"),
+  v300IndustryBreadth: () => req<{
+    source: string; degraded: boolean; updated_at?: string;
+    history_dates?: string[];
+    kpi?: { total: number; high_score: number; risk_alert: number };
+    rows: Record<string, unknown>[]; note: string;
+  }>("/api/v300/industry-breadth"),
+  v300LofArbitrage: (limit = 100) => req<{
+    source: string; degraded: boolean; total?: number; opportunity_count?: number;
+    rows: (PremiumFundRow & { volume_wan?: number | null; daily_limit?: unknown; status?: string; update_time?: string; is_opportunity?: boolean })[];
+    note: string;
+  }>("/api/v300/lof-arbitrage" + qs({ limit })),
+  v300ConvertibleBonds: (limit = 120) => req<{
+    source: string; degraded: boolean; total?: number;
+    rows: Record<string, unknown>[]; note?: string; error?: string;
+  }>("/api/v300/convertible-bonds" + qs({ limit })),
+  v300Macro: () => req<{ as_of: string; items: { id: string; name: string; desc: string }[] }>("/api/v300/macro"),
+  v300MacroDetail: (item = "a_stock", years = 10, metric = "pe") =>
+    req<Record<string, unknown>>("/api/v300/macro/detail" + qs({ item, years, metric })),
+  v300Tool: (toolId: string, opts?: { symbol?: string; org_type?: string }) =>
+    req<Record<string, unknown>>(`/api/v300/tool/${encodeURIComponent(toolId)}` + qs(opts ?? {})),
+  v300Chains: () => req<{
+    source: string;
+    groups: (V300ChainGroup & { sectors?: { key: string; label: string; chains: Record<string, unknown>[] }[] })[];
+    note: string;
+  }>("/api/v300/chains"),
+  v300ChainDetail: (chainId: number) =>
+    req<Record<string, unknown>>("/api/v300/chains/detail" + qs({ chain_id: chainId })),
+  v300Heatmap: (kind: "stock" | "etf" | "hk" | "us" = "stock", limit = 80) =>
+    req<{
+      source: string; kind: string;
+      stats?: { total: number; up: number; down: number; flat: number; total_amount: number };
+      rows: { code: string; name: string; change_pct: number | null; amount: number; price?: number | null; industry?: string }[];
+    }>("/api/v300/heatmap" + qs({ kind, limit })),
+  v300QuotesEtfs: (params?: { category_1?: string; category_2?: string; q?: string; limit?: number }) =>
+    req<{ source: string; categories_1: string[]; categories_2: string[]; total: number; rows: Record<string, unknown>[] }>(
+      "/api/v300/quotes/etfs" + qs(params ?? {})),
+  v300QuotesStocks: (params?: { market?: string; q?: string; level1?: string; limit?: number }) =>
+    req<{ source: string; market: string; level1_list?: string[]; total: number; rows: Record<string, unknown>[] }>(
+      "/api/v300/quotes/stocks" + qs(params ?? {})),
+  v300QuotesFunds: (params?: { fund_type?: string; q?: string; limit?: number }) =>
+    req<{ source: string; total_universe: number; fund_types: string[]; total: number; rows: Record<string, unknown>[] }>(
+      "/api/v300/quotes/funds" + qs(params ?? {})),
+  v300Breakfast: () => req<Record<string, unknown>>("/api/v300/breakfast"),
+  v300Articles: (limit = 30) => req<{ source: string; articles: Record<string, unknown>[]; blogs: Record<string, unknown>[] }>(
+    "/api/v300/articles" + qs({ limit })),
+  resilienceHealth: () => req<{
+    providers: Record<string, { label?: string; healthy: boolean; cooldown_remaining_s: number; avg_ms: number | null; ok_count: number; fails: number; last_ok_at?: string; last_error?: string }>;
+    cache?: { cached_entries: number; latest_updated_at: string | null };
+  }>("/api/resilience/health"),
+  resilienceClearCache: () => req<{ ok: boolean; removed: number }>("/api/resilience/cache/clear", { method: "POST" }),
   v300News: (limit = 30) => req<{ source: string; breakfast: V300NewsItem[]; items: V300NewsItem[]; count: number }>("/api/v300/news" + qs({ limit })),
 };

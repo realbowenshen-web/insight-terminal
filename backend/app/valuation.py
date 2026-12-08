@@ -100,11 +100,10 @@ _YIELD_FIELDS = {
 
 
 def bond_yield(days: int = 60) -> dict:
-    """中美国债收益率曲线（最近 `days` 个交易日）。
-
-    为什么需要它：股债性价比、资产配置、以及"利率下行利好成长股"这类判断
-    都建立在 10Y 上。没有它，"估值贵不贵"只能看 PE，看不出相对债券的吸引力。
-    """
+    """中美国债收益率曲线（最近 `days` 个交易日，含 DuckDB 快照备灾）。"""
+    from . import resilience
+    ck = f"val:bond_yield:{days}"
+    t0 = time.perf_counter()
     try:
         r = _session.get(
             "https://datacenter-web.eastmoney.com/api/data/v1/get",
@@ -114,12 +113,25 @@ def bond_yield(days: int = 60) -> dict:
             timeout=12)
         data = r.json()
     except Exception as e:  # noqa: BLE001 - 网络/解析都归为源故障
+        resilience.record_failure("eastmoney_dc", str(e))
+        cached = resilience.cache_load(ck)
+        if cached and isinstance(cached[0], dict):
+            return {**cached[0], "source": "eastmoney_yield(备灾快照)"}
         raise ValuationError("eastmoney_yield", f"网络或解析失败: {e}") from None
     if data.get("success") is False:
+        resilience.record_failure("eastmoney_dc", str(data.get("message")))
+        cached = resilience.cache_load(ck)
+        if cached and isinstance(cached[0], dict):
+            return {**cached[0], "source": "eastmoney_yield(备灾快照)"}
         raise ValuationError("eastmoney_yield", str(data.get("message") or "报表查询失败"))
     rows = ((data.get("result") or {}).get("data")) or []
     if not rows:
+        resilience.record_failure("eastmoney_dc", "返回空行集")
+        cached = resilience.cache_load(ck)
+        if cached and isinstance(cached[0], dict):
+            return {**cached[0], "source": "eastmoney_yield(备灾快照)"}
         raise ValuationError("eastmoney_yield", "返回空行集")
+    resilience.record_success("eastmoney_dc", (time.perf_counter() - t0) * 1000.0)
 
     def pick(row: dict, group: str) -> dict:
         return {k: _f(row.get(f)) for k, f in _YIELD_FIELDS[group].items()}
@@ -128,16 +140,17 @@ def bond_yield(days: int = 60) -> dict:
     hist = [{"date": (x.get("SOLAR_DATE") or "")[:10], **pick(x, "cn")}
             for x in reversed(rows)]
     cn, us = pick(latest, "cn"), pick(latest, "us")
-    return {
+    out = {
         "date": (latest.get("SOLAR_DATE") or "")[:10],
         "cn": cn, "us": us,
         "cn_10y_minus_2y": (cn["10y"] - cn["2y"]) if None not in (cn["10y"], cn["2y"]) else None,
         "us_10y_minus_2y": (us["10y"] - us["2y"]) if None not in (us["10y"], us["2y"]) else None,
-        # 中美利差：负值表示中国利率更低（当前是常态）
         "cn_us_10y_spread": (cn["10y"] - us["10y"]) if None not in (cn["10y"], us["10y"]) else None,
         "history": hist[-days:],
         "source": "eastmoney_yield",
     }
+    resilience.cache_save(ck, out, "eastmoney_yield")
+    return out
 
 
 # ---------------------------------------------------------------- 指数估值（蛋卷）
@@ -175,20 +188,28 @@ def index_valuation(code: str) -> dict:
 
 
 def index_valuation_list(limit: int = 200) -> dict:
-    """全部指数的估值分位 —— 用来回答"现在市场上还有什么便宜货"。
-
-    按 PE 分位升序（最便宜在前）。PE 不适用的指数（`pe=0`）排到最后，
-    不能因为"pe 小"就把地产指数排到最便宜的第一名。
-    """
+    """全部指数的估值分位（含 DuckDB 持久化快照备灾兜底）。"""
+    from . import resilience
+    ck = f"val:index_list:{limit}"
+    t0 = time.perf_counter()
     try:
         r = _session.get("https://danjuanfunds.com/djapi/index_eva/dj",
                          headers={"Referer": "https://danjuanfunds.com/"}, timeout=12)
         j = r.json()
     except Exception as e:  # noqa: BLE001
+        resilience.record_failure("danjuan", str(e))
+        cached = resilience.cache_load(ck)
+        if cached and isinstance(cached[0], dict):
+            return {**cached[0], "source": "danjuan(备灾快照)"}
         raise ValuationError("danjuan", f"网络或解析失败: {e}") from None
     items = ((j.get("data") or {}).get("items")) or []
     if not items:
+        resilience.record_failure("danjuan", "返回空列表")
+        cached = resilience.cache_load(ck)
+        if cached and isinstance(cached[0], dict):
+            return {**cached[0], "source": "danjuan(备灾快照)"}
         raise ValuationError("danjuan", "返回空列表")
+    resilience.record_success("danjuan", (time.perf_counter() - t0) * 1000.0)
     out = []
     for d in items:
         pe, pb = _f(d.get("pe")), _f(d.get("pb"))
@@ -202,15 +223,16 @@ def index_valuation_list(limit: int = 200) -> dict:
             "dividend_yield": _f(d.get("yeild")),
             "date": d.get("date"), "source": "danjuan",
         })
-    # 有 PE 的按分位升序，没 PE 的沉底
     out.sort(key=lambda x: (x["pe_percentile"] is None, x["pe_percentile"] or 0))
     dist: dict[str, int] = {}
     for x in out:
         g = x["grade"] or "无数据"
         dist[g] = dist.get(g, 0) + 1
-    return {"items": out[:limit], "total": len(out),
-            "truncated": len(out) > limit, "distribution": dist,
-            "source": "danjuan"}
+    res = {"items": out[:limit], "total": len(out),
+           "truncated": len(out) > limit, "distribution": dist,
+           "source": "danjuan"}
+    resilience.cache_save(ck, res, "danjuan")
+    return res
 
 
 def equity_bond_spread(indices: list[str] | None = None) -> dict:

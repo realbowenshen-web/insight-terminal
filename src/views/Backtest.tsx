@@ -1,11 +1,32 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import type { EChartsOption } from "echarts";
 import {
   api, type BacktestBatchResult, type BacktestMultiResult,
   type BacktestResult, type BacktestRunRow, type StrategyMeta,
 } from "../api";
-import { EquityChart, MultiLineChart } from "../components/Charts";
+import { MultiLineChart } from "../components/Charts";
+import { EChart } from "../components/EChart";
 import { Badge, Empty, ErrorBox, Loading, Panel, Segmented, Stat } from "../components/ui";
 import { fmt, money, pct, ratio } from "../lib/format";
+import { FALL, RISE } from "../lib/macroCharts";
+
+const QUICK_SYMBOLS = [
+  { code: "510300", name: "沪深300ETF" },
+  { code: "510500", name: "中证500ETF" },
+  { code: "588000", name: "科创50ETF" },
+  { code: "159941", name: "纳指ETF" },
+  { code: "518880", name: "黄金ETF" },
+  { code: "600519", name: "贵州茅台" },
+  { code: "300750", name: "宁德时代" },
+  { code: "002594", name: "比亚迪" },
+];
+
+const QUICK_SCENES = [
+  { id: "trend", label: "🛡️ 稳健趋势（沪深300ETF）", sym: "510300", key: "ma_cross", cash: "100000", stop: "0.08", take: "0.25", trail: "", bars: "500", mode: "single" },
+  { id: "swing", label: "⚡ 短线波段（科创50ETF）", sym: "588000", key: "macd_cross", cash: "100000", stop: "0.05", take: "0.15", trail: "0.08", bars: "500", mode: "single" },
+  { id: "dip", label: "💎 黄金坑抄底（贵州茅台）", sym: "600519", key: "rsi_reversion", cash: "300000", stop: "0.08", take: "0.22", trail: "0.10", bars: "750", mode: "single" },
+  { id: "pk", label: "🏆 一键全策略 PK", sym: "510300", key: "ma_cross", cash: "100000", stop: "0.08", take: "0.25", trail: "", bars: "500", mode: "batch" },
+];
 
 const REASON: Record<string, string> = {
   signal: "策略信号", stop_loss: "止损", take_profit: "止盈",
@@ -89,6 +110,7 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
   const [multiErr, setMultiErr] = useState<string | null>(null);
   const [multiSymbols, setMultiSymbols] = useState("600519,000858,601318,510300");
   const [runs, setRuns] = useState<BacktestRunRow[]>([]);
+  const [showAdv, setShowAdv] = useState(false);
 
   useEffect(() => { setSym(symbol); }, [symbol]);
 
@@ -206,6 +228,89 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
   const degraded = st && oos && st.total_return !== null && oos.total_return !== null
     && oos.total_return < st.total_return * 0.5;
 
+  const calmar = useMemo(() => {
+    if (!st || st.annual_return == null || st.max_drawdown == null || Math.abs(st.max_drawdown) < 1e-6) return null;
+    return st.annual_return / Math.abs(st.max_drawdown);
+  }, [st]);
+
+  const equityOption = useMemo<EChartsOption | null>(() => {
+    if (!res?.equity_curve?.length) return null;
+    const curve = res.equity_curve;
+    const dates = curve.map((c) => c.date);
+    let peak = curve[0].equity || 1;
+    const ddPct = curve.map((c) => {
+      if (c.equity > peak) peak = c.equity;
+      return peak > 0 ? +(((c.equity - peak) / peak) * 100).toFixed(2) : 0;
+    });
+    const oosIdx = curve.findIndex((c) => c.in_oos);
+    const tradeMark = (res.trades ?? []).slice(0, 60).map((t) => {
+      const idx = dates.indexOf(t.date);
+      const eq = idx >= 0 ? curve[idx].equity : null;
+      return eq == null ? null : {
+        name: t.action === "buy" ? "买" : "卖",
+        coord: [t.date, eq],
+        value: t.action === "buy" ? "B" : "S",
+        itemStyle: { color: t.action === "buy" ? RISE : FALL },
+      };
+    }).filter(Boolean);
+
+    return {
+      animation: false,
+      tooltip: { trigger: "axis", axisPointer: { type: "cross", link: [{ xAxisIndex: "all" }] }, backgroundColor: "#101720", borderColor: "#26333f", textStyle: { color: "#dbe4f0" } },
+      legend: { data: ["策略权益", "动态回撤(%)"], textStyle: { color: "#9db0c6" }, top: 4 },
+      grid: [{ left: 62, right: 20, top: "10%", height: "54%" }, { left: 62, right: 20, top: "71%", height: "20%" }],
+      xAxis: [
+        { type: "category", data: dates, boundaryGap: false, axisLabel: { show: false }, gridIndex: 0 },
+        { type: "category", data: dates, boundaryGap: false, axisLabel: { color: "#8a9bb0" }, gridIndex: 1 },
+      ],
+      yAxis: [
+        { type: "value", scale: true, gridIndex: 0, splitLine: { lineStyle: { color: "#1f2b3a" } }, axisLabel: { color: "#8a9bb0" } },
+        { type: "value", max: 0, gridIndex: 1, splitLine: { lineStyle: { color: "#1f2b3a" } }, axisLabel: { color: "#8a9bb0", formatter: (v: number) => `${v}%` } },
+      ],
+      series: [
+        {
+          name: "策略权益", type: "line", symbol: "none", data: curve.map((c) => +c.equity.toFixed(2)),
+          lineStyle: { width: 2, color: RISE }, xAxisIndex: 0, yAxisIndex: 0,
+          areaStyle: { color: "rgba(239,83,80,0.12)" },
+          markArea: oosIdx >= 0 ? { silent: true, itemStyle: { color: "rgba(64,158,255,0.08)" }, data: [[{ xAxis: dates[oosIdx] }, { xAxis: dates[dates.length - 1] }]] } : undefined,
+          markPoint: tradeMark.length ? { symbolSize: 22, data: tradeMark as any } : undefined,
+        },
+        {
+          name: "动态回撤(%)", type: "line", symbol: "none", data: ddPct,
+          lineStyle: { width: 1.5, color: FALL }, areaStyle: { color: "rgba(20,177,67,0.22)" }, xAxisIndex: 1, yAxisIndex: 1,
+        },
+      ],
+    };
+  }, [res]);
+
+  const applyScene = (sc: (typeof QUICK_SCENES)[number]) => {
+    const m = meta.find((x) => x.key === sc.key) ?? meta[0];
+    setMode(sc.mode);
+    setSym(sc.sym);
+    if (m) { setKey(m.key); setParams({ ...m.params }); }
+    setCash(sc.cash);
+    setStopLoss(sc.stop);
+    setTakeProfit(sc.take);
+    setTrailing(sc.trail);
+    setBars(sc.bars);
+    if (sc.mode === "batch") {
+      setTimeout(() => void runBatch(Number(sc.cash)), 50);
+    } else {
+      setBusy(true);
+      setErr(null);
+      api.backtest({
+        symbol: sc.sym, strategy: m?.key || sc.key, params: m?.params ?? {},
+        initial_cash: Number(sc.cash), train_ratio: 0.7,
+        stop_loss_pct: sc.stop ? Number(sc.stop) : null,
+        take_profit_pct: sc.take ? Number(sc.take) : null,
+        trailing_stop_pct: sc.trail ? Number(sc.trail) : null,
+        slippage_bps: 5, bars: Number(sc.bars),
+      }).then((r) => { setRes(r); void loadRuns(); })
+        .catch((e) => setErr(e instanceof Error ? e.message : String(e)))
+        .finally(() => setBusy(false));
+    }
+  };
+
   /** 按钮回调：先把输入框改成目标本金（用户看得见改了什么），再按这个值重跑。 */
   const raiseTo = (cost: number) => {
     setCash(String(cost));
@@ -222,25 +327,44 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
 
   return (
     <div className="stack">
-      <Panel title="回测设置" extra={
+      <Panel title="一键智能回测（傻瓜式开箱即用 · 专业 A 股约束引擎）" extra={
         <Segmented options={[
           { value: "single", label: "单策略" },
           { value: "batch", label: "横向对比" },
           { value: "multi", label: "多标的" },
         ]} value={mode} onChange={setMode} />
       }>
+        <div className="row gap8 mb8" style={{ flexWrap: "wrap", alignItems: "center" }}>
+          <span className="tiny muted">一键模板：</span>
+          {QUICK_SCENES.map((sc) => (
+            <button key={sc.id} className="pick-chip" disabled={busy} onClick={() => applyScene(sc)}>
+              {sc.label}
+            </button>
+          ))}
+        </div>
+        {mode !== "multi" ? (
+          <div className="row gap6 mb8" style={{ flexWrap: "wrap", alignItems: "center" }}>
+            <span className="tiny muted">常用标的：</span>
+            {QUICK_SYMBOLS.map((qs) => (
+              <button key={qs.code} className={`pick-chip${sym === qs.code ? " on" : ""}`} onClick={() => setSym(qs.code)}>
+                {qs.name} ({qs.code})
+              </button>
+            ))}
+          </div>
+        ) : null}
+
         <div className="form-grid">
-          <label>{mode === "multi" ? "标的列表（逗号分隔，2~20 只）" : "股票代码"}
+          <label>{mode === "multi" ? "标的列表（逗号分隔，2~20 只）" : "标的代码"}
             {mode === "multi" ? (
               <input value={multiSymbols} placeholder="600519,000858,510300"
                 onChange={(e) => setMultiSymbols(e.target.value)} />
             ) : (
-              <input value={sym} placeholder="600519 / sh000001"
+              <input value={sym} placeholder="600519 / 510300"
                 onChange={(e) => setSym(e.target.value)} />
             )}
           </label>
           {mode !== "batch" ? (
-            <label>策略
+            <label>策略模型
               <select value={key} onChange={(e) => choose(e.target.value)}>
                 {meta.map((m) => (
                   <option key={m.key} value={m.key}>
@@ -250,29 +374,45 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
               </select>
             </label>
           ) : null}
-          <label>初始资金 元
+          <label>初始资金 (元)
             <input value={cash} onChange={(e) => setCash(e.target.value)} />
           </label>
-          <label>回测根数（日K）
-            <input value={bars} onChange={(e) => setBars(e.target.value)} />
-          </label>
-          <label>止损（如 0.08 = -8%，留空关闭）
-            <input value={stopLoss} onChange={(e) => setStopLoss(e.target.value)} />
-          </label>
-          <label>止盈（如 0.25 = +25%，留空关闭）
-            <input value={takeProfit} onChange={(e) => setTakeProfit(e.target.value)} />
-          </label>
-          <label>移动止损（自最高点回撤，如 0.1）
-            <input value={trailing} placeholder="留空关闭"
-              onChange={(e) => setTrailing(e.target.value)} />
-          </label>
-          <label>样本内占比
-            <input value={trainRatio} onChange={(e) => setTrainRatio(e.target.value)} />
-          </label>
-          <label>滑点 bp
-            <input value={slippage} onChange={(e) => setSlippage(e.target.value)} />
+          <label>回测周期 (交易日)
+            <select value={bars} onChange={(e) => setBars(e.target.value)}>
+              <option value="250">近 1 年 (250日)</option>
+              <option value="500">近 2 年 (500日)</option>
+              <option value="750">近 3 年 (750日)</option>
+              <option value="1250">近 5 年 (1250日)</option>
+            </select>
           </label>
         </div>
+
+        <div className="mt8 mb8">
+          <button className="btn ghost sm" onClick={() => setShowAdv((v) => !v)}>
+            {showAdv ? "收起高级风控参数 ▲" : "⚙️ 高级专业参数（止损/止盈/样本内外切分/滑点）▼"}
+          </button>
+        </div>
+
+        {showAdv ? (
+          <div className="form-grid mb8">
+            <label>止损比例（0.08 = -8%）
+              <input value={stopLoss} onChange={(e) => setStopLoss(e.target.value)} />
+            </label>
+            <label>止盈比例（0.25 = +25%）
+              <input value={takeProfit} onChange={(e) => setTakeProfit(e.target.value)} />
+            </label>
+            <label>移动止损（自高点回撤）
+              <input value={trailing} placeholder="留空关闭"
+                onChange={(e) => setTrailing(e.target.value)} />
+            </label>
+            <label>样本内训练占比
+              <input value={trainRatio} onChange={(e) => setTrainRatio(e.target.value)} />
+            </label>
+            <label>冲击滑点 (bp)
+              <input value={slippage} onChange={(e) => setSlippage(e.target.value)} />
+            </label>
+          </div>
+        ) : null}
 
         {mode !== "batch" && current && Object.keys(params).length ? (
           <div className="param-row">
@@ -553,16 +693,25 @@ export function BacktestView({ symbol, onPick }: { symbol: string; onPick: (s: s
             <Stat label="最大回撤" value={pct((st.max_drawdown ?? 0) * 100)}
               tone="down" hint={`基准 ${pct((res.benchmark.buy_hold_max_dd ?? 0) * 100)}`} />
             <Stat label="夏普" value={fmt(st.sharpe)} />
+            <Stat label="卡玛比率" value={fmt(calmar)} hint="年化 ÷ |最大回撤|" />
             <Stat label="胜率" value={ratio(st.win_rate, 1)} />
             <Stat label="盈亏比" value={fmt(st.profit_factor)} />
             <Stat label="交易次数" value={st.trade_count} />
             <Stat label="期末权益" value={money(st.final_equity)} />
           </div>
 
-          <Panel title="权益曲线" extra={
-            <span className="muted tiny">虚线=初始本金，阴影=样本外区间</span>
+          <div className="note-bar">
+            <b>📊 回测诊断结论：</b>
+            {res.strategy_name} 在 {res.symbol} 区间内总收益 <b>{pct((st.total_return ?? 0) * 100)}</b>
+            （{(st.excess_return ?? 0) >= 0 ? "跑赢" : "跑输"}买入持有 {pct(Math.abs((st.excess_return ?? 0) * 100))}），
+            最大回撤 <b>{pct((st.max_drawdown ?? 0) * 100)}</b>，
+            {degraded ? "⚠️ 样本外收益明显衰减，注意过拟合风险。" : "✅ 样本外表现稳健，无显著过拟合迹象。"}
+          </div>
+
+          <Panel title="专业权益净值 & 动态回撤联动图" extra={
+            <span className="muted tiny">蓝色阴影=样本外验证区 · B/S=买卖成交点</span>
           }>
-            <EquityChart curve={res.equity_curve} initial={Number(cash) || 100000} />
+            {equityOption ? <EChart option={equityOption} height={420} /> : null}
           </Panel>
 
           <Panel title="样本内 / 样本外对照" className="span-6">

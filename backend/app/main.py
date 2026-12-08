@@ -31,7 +31,7 @@ from . import margin, quality
 from . import options as opt
 from . import ticks
 from . import portfolio, regime, valuation
-from . import sources, timing, value300
+from . import sources, timing, value300, resilience
 from .backtest import BacktestConfig, Bar, Backtester, CostModel, RiskConfig
 from .db import connect, db_path, migrate
 from .scanner import Filter
@@ -52,7 +52,7 @@ def _type_label(kind: str | None) -> str:
     return _TYPE_LABEL.get(kind or "", kind or "未知")
 
 
-VERSION = "0.12.0"
+VERSION = "0.14.0"
 BJ = timezone(timedelta(hours=8))
 
 @asynccontextmanager
@@ -64,6 +64,8 @@ async def _lifespan(_app: FastAPI):
             print(f"[migrate] applied: {done}")
     finally:
         conn.close()
+    import threading
+    threading.Thread(target=value300.warm_cache_loop, daemon=True, name="v300-warm").start()
     yield
 
 
@@ -280,78 +282,82 @@ def diagnostics():
 
 @app.get("/api/market/overview")
 def market_overview():
-    """市场总览：指数 + 情绪 + 涨跌幅榜 + 板块 + 基金。
-
-    涨跌幅榜与情绪温度**共用同一份全市场快照**（同源），
-    任一块失败给 null + error，不伪装成空列表。
-    """
+    """市场总览：并发拉取指数 + 全市场快照 + 板块 + 基金 + 贪婪温度，缩短首屏冷启动延迟。"""
+    from concurrent.futures import ThreadPoolExecutor
     out: dict[str, Any] = {"as_of": _now_bj()}
 
+    ex = ThreadPoolExecutor(max_workers=6)
     try:
-        out["indices"], out["indices_source"] = sources.fetch_indices()
-        out["indices_error"] = None
-    except SourceError as e:
-        out["indices"], out["indices_source"] = None, None
-        out["indices_error"] = str(e)
+        f_idx = ex.submit(sources.fetch_indices)
+        f_all = ex.submit(sources.fetch_all_a_shares)
+        f_sec_i = ex.submit(sources.sectors_block, "industry", 12)
+        f_sec_c = ex.submit(sources.sectors_block, "concept", 12)
+        f_funds = ex.submit(sources.funds_block, 12)
+        f_val = ex.submit(valuation.index_valuation_list, 200)
+        f_k = ex.submit(fetch_kline_daily, "000300", "sh", 260)
 
-    rows: list[dict] = []
-    snap_err: str | None = None
-    try:
-        rows = sources.fetch_all_a_shares()
-    except SourceError as e:
-        snap_err = str(e)
-
-    if rows:
         try:
-            out["breadth"] = timing.breadth_from_rows(rows)
-            out["breadth_error"] = None
-        except RuntimeError as e:
-            out["breadth"], out["breadth_error"] = None, str(e)
-        valid = [r for r in rows if r.get("change_pct") is not None and r.get("price")]
-        out["gainers"] = sorted(valid, key=lambda r: r["change_pct"], reverse=True)[:12]
-        out["losers"] = sorted(valid, key=lambda r: r["change_pct"])[:12]
-        out["universe"] = {"total": len(rows), "with_change": len(valid)}
-    else:
-        out["breadth"], out["breadth_error"] = None, snap_err or "全市场快照为空"
-        out["gainers"] = out["losers"] = out["universe"] = None
-
-    for key, fn in (
-        ("sectors_industry", lambda: sources.sectors_block("industry", 12)),
-        ("sectors_concept", lambda: sources.sectors_block("concept", 12)),
-        ("funds", lambda: sources.funds_block(12)),
-    ):
-        try:
-            blk = fn()
-            if key.startswith("sectors_") and isinstance(blk, dict) and isinstance(blk.get("rows"), list):
-                for sr in blk["rows"]:
-                    if isinstance(sr, dict) and sr.get("name"):
-                        sr["etfs"] = fund_radar.sector_etfs_for(sr["name"])
-            out[key] = blk
-            out[f"{key}_error"] = None
+            out["indices"], out["indices_source"] = f_idx.result()
+            out["indices_error"] = None
         except SourceError as e:
-            out[key], out[f"{key}_error"] = None, str(e)
+            out["indices"], out["indices_source"] = None, None
+            out["indices_error"] = str(e)
 
-    # App 融合：贪婪温度（动态 N/6 分项）+ 交易日历状态
-    val_summary = None
-    try:
-        vi = valuation.all_indices()
-        if isinstance(vi, dict):
-            val_summary = vi.get("summary")
-    except Exception:
-        pass
-    hs300_closes = None
-    try:
-        kr, _ = fetch_kline_daily("000300", "sh", limit=260)
-        hs300_closes = [k.close for k in kr if k.close is not None]
-    except Exception:
-        pass
+        rows: list[dict] = []
+        snap_err: str | None = None
+        try:
+            rows = f_all.result()
+        except SourceError as e:
+            snap_err = str(e)
+
+        if rows:
+            try:
+                out["breadth"] = timing.breadth_from_rows(rows)
+                out["breadth_error"] = None
+            except RuntimeError as e:
+                out["breadth"], out["breadth_error"] = None, str(e)
+            valid = [r for r in rows if r.get("change_pct") is not None and r.get("price")]
+            out["gainers"] = sorted(valid, key=lambda r: r["change_pct"], reverse=True)[:12]
+            out["losers"] = sorted(valid, key=lambda r: r["change_pct"])[:12]
+            out["universe"] = {"total": len(rows), "with_change": len(valid)}
+        else:
+            out["breadth"], out["breadth_error"] = None, snap_err or "全市场快照为空"
+            out["gainers"] = out["losers"] = out["universe"] = None
+
+        for key, fut in (("sectors_industry", f_sec_i), ("sectors_concept", f_sec_c), ("funds", f_funds)):
+            try:
+                blk = fut.result()
+                if key.startswith("sectors_") and isinstance(blk, dict) and isinstance(blk.get("rows"), list):
+                    for sr in blk["rows"]:
+                        if isinstance(sr, dict) and sr.get("name"):
+                            sr["etfs"] = fund_radar.sector_etfs_for(sr["name"])
+                out[key] = blk
+                out[f"{key}_error"] = None
+            except SourceError as e:
+                out[key], out[f"{key}_error"] = None, str(e)
+
+        val_summary = None
+        hs300_closes = None
+        try:
+            vi = f_val.result(timeout=1.5)
+            if isinstance(vi, dict):
+                val_summary = vi.get("summary") or {"grades": vi.get("grades")}
+        except Exception:
+            pass
+        try:
+            kr, _ = f_k.result(timeout=1.5)
+            hs300_closes = [k.close for k in kr if k.close is not None]
+        except Exception:
+            pass
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
     out["greed"] = timing.greed_temperature(out.get("breadth"), val_summary, hs300_closes)
     out["calendar"] = timing.trading_calendar_status()
 
     info = sources.snapshot_info()
     out["snapshot"] = info
     if rows and not info["complete"]:
-        # 残缺样本绝不能冒充"全市场"：涨跌家数、涨跌幅榜都会偏
         out["warning"] = (f"全市场快照不完整：源报 {info['total']} 只，"
                           f"实取 {info['fetched']} 只（缺 {info['missing']} 只），"
                           "情绪与榜单可能有偏差")
@@ -2142,13 +2148,26 @@ def api_v300_industry_breadth():
 
 
 @app.get("/api/v300/lof-arbitrage")
-def api_v300_lof_arbitrage(limit: int = Query(50, ge=10, le=120)):
+def api_v300_lof_arbitrage(limit: int = Query(50, ge=10, le=500)):
     return value300.lof_arbitrage(limit=limit)
 
 
 @app.get("/api/v300/convertible-bonds")
-def api_v300_cb(limit: int = Query(50, ge=10, le=120)):
+def api_v300_cb(limit: int = Query(50, ge=10, le=500)):
     return value300.convertible_bonds(limit=limit)
+
+
+@app.get("/api/resilience/health")
+def api_resilience_health():
+    """全平台数据源健康度、熔断状态与 DuckDB 备灾快照库统计。"""
+    return {"providers": resilience.health_snapshot(), "cache": resilience.cache_stats()}
+
+
+@app.post("/api/resilience/cache/clear")
+def api_resilience_cache_clear(prefix: str | None = None):
+    """清空本地备灾缓存，强制下次请求从实时上游拉取。"""
+    removed = resilience.clear_cache(prefix)
+    return {"ok": True, "removed": removed}
 
 
 @app.get("/api/v300/macro")
@@ -2156,11 +2175,92 @@ def api_v300_macro():
     return value300.macro_overview()
 
 
+@app.get("/api/v300/macro/detail")
+def api_v300_macro_detail(
+    item: str = Query("a_stock"),
+    years: int = Query(10, ge=1, le=10),
+    metric: str = Query("pe"),
+):
+    return value300.macro_detail(item=item, years=years, metric=metric)
+
+
+@app.get("/api/v300/tool/{tool_id}")
+def api_v300_tool(
+    tool_id: str,
+    symbol: str = Query("510300"),
+    org_type: str = Query("all"),
+):
+    return value300.toolbox_data(tool_id, symbol=symbol, org_type=org_type)
+
+
 @app.get("/api/v300/chains")
 def api_v300_chains():
     return value300.industry_chains()
 
 
+@app.get("/api/v300/chains/detail")
+def api_v300_chain_detail(chain_id: int = Query(...)):
+    return value300.industry_chain_detail(chain_id)
+
+
+@app.get("/api/v300/heatmap")
+def api_v300_heatmap(kind: str = Query("stock"), limit: int = Query(80, ge=10, le=120)):
+    return value300.market_heatmap(kind=kind, limit=limit)
+
+
+@app.get("/api/v300/quotes/etfs")
+def api_v300_quotes_etfs(
+    category_1: str = Query(""),
+    category_2: str = Query(""),
+    q: str = Query(""),
+    limit: int = Query(200, ge=20, le=600),
+):
+    return value300.etfs_quote_list(category_1=category_1, category_2=category_2, q=q, limit=limit)
+
+
+@app.get("/api/v300/quotes/stocks")
+def api_v300_quotes_stocks(
+    market: str = Query("industries"),
+    q: str = Query(""),
+    level1: str = Query(""),
+    limit: int = Query(150, ge=20, le=300),
+):
+    return value300.stocks_quote_hub(market=market, q=q, level1=level1, limit=limit)
+
+
+@app.get("/api/v300/quotes/funds")
+def api_v300_quotes_funds(
+    fund_type: str = Query(""),
+    q: str = Query(""),
+    limit: int = Query(120, ge=20, le=300),
+):
+    return value300.otc_funds_list(fund_type=fund_type, q=q, limit=limit)
+
+
+@app.get("/api/v300/breakfast")
+def api_v300_breakfast():
+    return value300.cjzc_breakfast()
+
+
+@app.get("/api/v300/articles")
+def api_v300_articles(limit: int = Query(30, ge=5, le=80)):
+    return value300.articles_and_blogs(limit=limit)
+
+
 @app.get("/api/v300/news")
 def api_v300_news(limit: int = Query(30, ge=10, le=80)):
     return value300.news_feed(limit=limit)
+
+
+@app.get("/api/v300/raw")
+def api_v300_raw(path: str = Query(...), p: str = Query("", description="原始查询串，如 limit=750&symbol=510300")):
+    """透传 value300 原始接口（含重试 + DuckDB 快照回放）。前端按站点原逻辑处理数据。"""
+    from fastapi.responses import JSONResponse
+    params = dict(x.split("=", 1) for x in p.split("&") if "=" in x)
+    try:
+        data = value300.raw_proxy(path, params)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    except RuntimeError as e:
+        raise HTTPException(502, str(e)) from None
+    return JSONResponse(data)

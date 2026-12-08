@@ -450,17 +450,32 @@ def broad_etf_shares(codes: list[tuple[str, str]] | None = None) -> dict:
 # ------------------------------------------------------- 汇总
 
 def flow_board(limit: int = 20) -> dict:
-    """资金面总览：北向 + 龙虎榜 + 大宗 + 调研，各取头部。
+    """资金面总览：北向 + 龙虎榜 + 大宗 + 调研，各取头部（含 DuckDB 持久化快照备灾）。
 
-    每个板块独立 try —— 一个源挂了不该让整页空白（用户会以为全都没数据）。
+    每个板块独立 try —— 任一板块成功即落盘快照，偶发瞬断时自动回放最近有效快照。
     """
+    from . import resilience
     out: dict = {}
     for key, fn in (("northbound", northbound),
                     ("billboard", lambda: billboard(limit=limit)),
                     ("block_trade", lambda: block_trade(limit=limit)),
                     ("org_survey", lambda: org_survey(limit=limit))):
+        ck = f"flow_board:{key}:{limit}"
+        t0 = time.perf_counter()
         try:
-            out[key] = fn()
+            res = fn()
+            resilience.record_success("eastmoney_dc", (time.perf_counter() - t0) * 1000.0)
+            resilience.cache_save(ck, res, str(res.get("source") or "eastmoney_dc"))
+            out[key] = res
         except (SourceError, RuntimeError) as e:
-            out[key] = {"rows": [], "error": str(e), "source": None}
+            resilience.record_failure("eastmoney_dc", str(e))
+            cached = resilience.cache_load(ck)
+            if cached and isinstance(cached[0], dict):
+                out[key] = {
+                    **cached[0],
+                    "source": f"{cached[1] or 'eastmoney_dc'}(备灾快照)",
+                    "error": None,
+                }
+            else:
+                out[key] = {"rows": [], "error": resilience.clean_err(e), "source": None}
     return out

@@ -13,27 +13,45 @@ import { fmt, money, pctPlain } from "../lib/format";
 import { FlowView } from "./Flow";
 import { OptionsView } from "./Options";
 import { OverviewView } from "./Overview";
+import {
+  CbScreenerPanel,
+  EtfQuotePanel,
+  HeatmapPanel,
+  LofArbitragePanel,
+  OtcFundsPanel,
+  StocksQuotePanel,
+} from "./QuotesV300Panels";
 import { RegimeView } from "./Regime";
 import { ValuationView } from "./Valuation";
 
 export type MarketTabId =
   | "temperature"
-  | "long_term"
-  | "sector"
+  | "etfs"
+  | "stocks"
+  | "funds"
+  | "heatmap"
+  | "lof"
+  | "cb"
   | "etf_flow"
+  | "sector"
   | "valuation"
   | "golden_pit"
-  | "macro"
+  | "long_term"
   | "options";
 
 const MARKET_TABS: TabDef[] = [
   { id: "temperature", label: "当日温度", hint: "情绪温度 + 贪婪温度 6 分项 + 指数总览" },
-  { id: "long_term", label: "长周期分位", hint: "主要宽基 250 日价格位置分位" },
+  { id: "etfs", label: "ETF行情", hint: "全市场 ETF 一级/二级分类与实时行情" },
+  { id: "stocks", label: "股票行情", hint: "A股行业估值聚合 / A股实时 / 港股 / 美股" },
+  { id: "funds", label: "场外基金", hint: "全量场外基金 1/3/5 年收益、回撤与夏普排名" },
+  { id: "heatmap", label: "行情热力图", hint: "A股 / ETF / 港股 / 美股 矩形树图热力分布" },
+  { id: "lof", label: "LOF溢价套利", hint: "LOF 实时折溢价与一键套利筛选（溢价>3%且成交>300万）" },
+  { id: "cb", label: "可转债", hint: "可转债双低值、转股价值、溢价率、评分与强赎/下修条款" },
+  { id: "etf_flow", label: "ETF与资金面", hint: "北向 / 龙虎榜 / 大宗 / ETF 情绪周期 / 一级份额申赎" },
   { id: "sector", label: "板块资金", hint: "行业/概念资金流 + 板块→ETF 映射" },
-  { id: "etf_flow", label: "ETF资金", hint: "ETF 情绪周期 / 一级申赎 / 资金面全景" },
   { id: "valuation", label: "指数估值", hint: "63 只指数 PE/PB 分位 + 股债性价比" },
   { id: "golden_pit", label: "黄金坑", hint: "8 盏底部灯 + 三线共振" },
-  { id: "macro", label: "宏观择时", hint: "十年风格轮动 + 双口径股债大底" },
+  { id: "long_term", label: "长周期分位", hint: "主要宽基 250 日价格位置分位" },
   { id: "options", label: "ETF期权", hint: "T型报价 / 持仓量 PCR / 最痛点位" },
 ];
 
@@ -431,6 +449,8 @@ export function MarketHub({
   onSelectTab,
   onPick,
   onPickFund,
+  onBacktest,
+  notify,
   onGotoLegacy,
   legacyRegimeAll,
 }: {
@@ -438,6 +458,8 @@ export function MarketHub({
   onSelectTab: (tab: MarketTabId) => void;
   onPick: (code: string) => void;
   onPickFund: (key: string) => void;
+  onBacktest: (code: string) => void;
+  notify: (msg: string, tone?: "ok" | "warn") => void;
   onGotoLegacy: (v: "valuation" | "flow" | "portfolio" | "fund") => void;
   legacyRegimeAll?: boolean;
 }) {
@@ -447,17 +469,34 @@ export function MarketHub({
         tabs={MARKET_TABS}
         activeId={activeTab}
         onSelect={(id) => onSelectTab(id as MarketTabId)}
-        storageKey="insight.tabOrder.market.v1"
+        storageKey="insight.tabOrder.market.v3"
       />
       {activeTab === "temperature" ? (
         <OverviewView onPick={onPick} onPickFund={onPickFund} onGoto={onGotoLegacy} />
+      ) : null}
+      {activeTab === "etfs" ? (
+        <EtfQuotePanel onPick={onPick} onPickFund={onPickFund} onBacktest={onBacktest} notify={notify} />
+      ) : null}
+      {activeTab === "stocks" ? (
+        <StocksQuotePanel onPick={onPick} onPickFund={onPickFund} onBacktest={onBacktest} notify={notify} />
+      ) : null}
+      {activeTab === "funds" ? (
+        <OtcFundsPanel onPick={onPick} onPickFund={onPickFund} onBacktest={onBacktest} notify={notify} />
+      ) : null}
+      {activeTab === "heatmap" ? (
+        <HeatmapPanel onPick={onPick} onPickFund={onPickFund} onBacktest={onBacktest} notify={notify} />
+      ) : null}
+      {activeTab === "lof" ? (
+        <LofArbitragePanel onPick={onPick} onPickFund={onPickFund} onBacktest={onBacktest} notify={notify} />
+      ) : null}
+      {activeTab === "cb" ? (
+        <CbScreenerPanel onPick={onPick} onPickFund={onPickFund} onBacktest={onBacktest} notify={notify} />
       ) : null}
       {activeTab === "long_term" ? <LongTermPanel /> : null}
       {activeTab === "sector" ? <SectorCapitalPanel onPickFund={onPickFund} /> : null}
       {activeTab === "etf_flow" ? <EtfCapitalPanel onPick={onPick} onPickFund={onPickFund} /> : null}
       {activeTab === "valuation" ? <ValuationView /> : null}
       {activeTab === "golden_pit" ? <RegimeView section={legacyRegimeAll ? "all" : "golden_pit"} /> : null}
-      {activeTab === "macro" ? <RegimeView section="macro" /> : null}
       {activeTab === "options" ? <OptionsView onPick={onPick} /> : null}
     </div>
   );

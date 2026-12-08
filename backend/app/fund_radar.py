@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 import math
 import re
+import time
 from typing import Any
 
 import requests
@@ -115,11 +116,15 @@ def etf_sentiment_cycle(code: str = "510300", days: int = 120) -> dict:
     if not krows:
         raise SourceError(f"取不到 {code} 日K")
 
-    # 东财主力资金日流向（可能偶发降级，失败时不阻断主图）
+    # 多级备灾获取二级主力资金流：东财 push2his → 多多量化 value300 → 新浪资金流 → DuckDB 持久化快照
+    from . import resilience
     flow_map: dict[str, float] = {}
     flow_error: str | None = None
+    flow_src_label = "eastmoney"
+    flow_cache_key = f"radar:etf_fflow:{code}"
     try:
         secid = f"{1 if mkt == 'sh' else 0}.{code}"
+        t0 = time.perf_counter()
         j = _get_json(
             "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
             {
@@ -137,21 +142,56 @@ def etf_sentiment_cycle(code: str = "510300", days: int = 120) -> dict:
             if len(parts) >= 2:
                 v = _num(parts[1])
                 if v is not None:
-                    flow_map[parts[0]] = round(v / 1e8, 4)  # 亿元
-    except Exception as e:
-        # 备灾兜底：东财 push2his 断连时自动切到新浪资金流
+                    flow_map[parts[0]] = round(v / 1e8, 4)
+        if not flow_map:
+            raise RuntimeError("东财资金流返回空集")
+        resilience.record_success("eastmoney", (time.perf_counter() - t0) * 1000.0)
+        resilience.cache_save(flow_cache_key, flow_map, "eastmoney")
+    except Exception as e1:
+        resilience.record_failure("eastmoney", str(e1))
+        # 备灾源 1：value300 /api/macro/sentiment/fflow
         try:
-            from . import flow as flow_mod
-            sf = flow_mod.stock_flow(code, days=min(days, 60))
-            for r in sf.get("rows") or []:
-                if r.get("date") and r.get("main") is not None:
-                    flow_map[r["date"]] = round(float(r["main"]) / 1e8, 4)
+            t0 = time.perf_counter()
+            r_v = sources._http_get(
+                f"https://value300.cn/api/macro/sentiment/fflow?symbol={code}",
+                headers={"User-Agent": sources.UA, "Referer": "https://value300.cn/"},
+                timeout=6,
+            )
+            if r_v.status_code == 200:
+                arr = ((r_v.json().get("data") or {}).get("data") or [])
+                for item in arr:
+                    if isinstance(item, dict) and item.get("date") and _num(item.get("main_net_inflow")) is not None:
+                        flow_map[str(item["date"])[:10]] = round(float(item["main_net_inflow"]) / 1e8, 4)
             if flow_map:
-                flow_error = "东财资金流断连，已自动切换为新浪兜底数据源"
-            else:
-                flow_error = f"二级资金流暂不可用：{e}"
-        except Exception:
-            flow_error = f"二级资金流暂不可用：{e}"
+                flow_src_label = "value300"
+                resilience.record_success("value300", (time.perf_counter() - t0) * 1000.0)
+                resilience.cache_save(flow_cache_key, flow_map, "value300")
+        except Exception as ev:
+            resilience.record_failure("value300", str(ev))
+
+        # 备灾源 2：新浪资金流
+        if not flow_map:
+            try:
+                from . import flow as flow_mod
+                sf = flow_mod.stock_flow(code, days=min(days, 60))
+                for r in sf.get("rows") or []:
+                    if r.get("date") and r.get("main") is not None:
+                        flow_map[r["date"]] = round(float(r["main"]) / 1e8, 4)
+                if flow_map:
+                    flow_src_label = "sina"
+                    resilience.cache_save(flow_cache_key, flow_map, "sina")
+            except Exception:
+                pass
+
+        # 备灾源 3：DuckDB 持久化快照
+        if not flow_map:
+            cached = resilience.cache_load(flow_cache_key)
+            if cached and isinstance(cached[0], dict):
+                flow_map = {str(k): float(v) for k, v in cached[0].items() if v is not None}
+                flow_src_label = f"快照({cached[1] or 'cache'})"
+
+        if not flow_map:
+            flow_error = f"二级资金流暂未就绪（{resilience.clean_err(e1)}）"
 
     closes = [r.close for r in krows]
     ma5 = ind.sma(closes, 5)

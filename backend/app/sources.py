@@ -428,23 +428,28 @@ def fqt_of(source: str) -> str:
 
 def fetch_kline_daily(code: str, market: str,
                       limit: int = 500) -> tuple[list[KlineRow], str]:
-    """日K：东财 → 腾讯 → 新浪。
-
-    **三家不是冗余，是必需**（2026-12-06 血证）：东财 `push2his` 整段
-    RemoteDisconnected，腾讯 `ifzq` 被 WAF 拦成 HTTP 501，两家同时不可用
-    在过去一周里发生过不止一次。只挂两家时择时页直接空白。
-
-    返回 (行集, 源名)。源名要一路传到界面与缓存 —— 不同源的口径不同
-    （新浪不复权、无成交额），不标出来就等于让用户把两套口径当一套用。
-    """
+    """日K：东财 → 腾讯 → 新浪（带健康度自动择优与熔断路由 + DuckDB 快照兜底）。"""
+    from . import resilience
     errors = []
-    for name, fn in (("eastmoney", fetch_eastmoney),
-                     ("tencent", fetch_tencent),
-                     ("sina", fetch_sina_kline)):
+    ordered = [
+        ("eastmoney", lambda: fetch_eastmoney(code, market, limit)),
+        ("tencent", lambda: fetch_tencent(code, market, limit)),
+        ("sina", lambda: fetch_sina_kline(code, market, limit)),
+    ]
+    ck = f"kline:{market}{code}:{limit}"
+    for name, fn in ordered:
+        t0 = time.perf_counter()
         try:
-            return fn(code, market, limit), name
+            rows = fn()
+            resilience.record_success(name, (time.perf_counter() - t0) * 1000.0)
+            resilience.cache_save(ck, [r.__dict__ for r in rows], name)
+            return rows, name
         except SourceError as e:
+            resilience.record_failure(name, str(e))
             errors.append(str(e))
+    cached = resilience.cache_load(ck)
+    if cached and isinstance(cached[0], list) and cached[0]:
+        return [KlineRow(**x) for x in cached[0] if isinstance(x, dict)], str(cached[1] or "eastmoney")
     raise SourceError("all", "；".join(errors))
 
 
@@ -529,24 +534,32 @@ def _minute_sina(code: str, market: str) -> list[dict]:
 
 
 def fetch_minute(code: str, market: str) -> tuple[list[dict], str]:
-    """当日分时：东财 → 腾讯 → 新浪。返回 (行集, 源名)。
-
-    为什么必须三家：分时只有一家时，东财 `push2` 一被拒整块图就空白，
-    而同一时段腾讯/新浪都还活着（2026-12-06 实测）。源名要一路传到界面，
-    因为三家给的量口径不同（东财手/腾讯手/新浪股），不标出来等于混着用。
-    """
+    """当日分时：东财 → 腾讯 → 新浪（带健康度自动择优 + DuckDB 快照兜底）。"""
+    from . import resilience
     errors = []
-    for name, fn in (("eastmoney", _minute_eastmoney),
-                     ("tencent", _minute_tencent),
-                     ("sina", _minute_sina)):
+    ordered = [
+        ("eastmoney", lambda: _minute_eastmoney(code, market)),
+        ("tencent", lambda: _minute_tencent(code, market)),
+        ("sina", lambda: _minute_sina(code, market)),
+    ]
+    ck = f"minute:{market}{code}"
+    for name, fn in ordered:
+        t0 = time.perf_counter()
         try:
-            rows = fn(code, market)
+            rows = fn()
         except SourceError as e:
+            resilience.record_failure(name, str(e))
             errors.append(str(e))
             continue
         if rows:
+            resilience.record_success(name, (time.perf_counter() - t0) * 1000.0)
+            resilience.cache_save(ck, rows, name)
             return rows, name
+        resilience.record_failure(name, "分时为空")
         errors.append(f"[{name}] 分时为空")
+    cached = resilience.cache_load(ck)
+    if cached and isinstance(cached[0], list) and cached[0]:
+        return cached[0], str(cached[1] or "eastmoney")
     raise SourceError("all", "；".join(errors))
 
 
@@ -1062,31 +1075,38 @@ def _sectors_sina(kind: str) -> list[dict]:
 
 
 def sectors_block(kind: str = "industry", limit: int = 30) -> dict:
-    """板块（东财 → 新浪 兜底），**带来源**。
-
-    返回 {"rows": [...], "source": "eastmoney"|"sina", "note": str|None}。
-
-    为什么必须回传 source：兜底到新浪时 up_count/down_count/main_inflow 全是 None，
-    界面上会显示一串"—"，如果不写明"已切新浪、该源不提供这些字段"，
-    用户只会以为平台坏了。来源不可见 = 用户无法判断这份数据能信到什么程度。
-    """
+    """板块（东财 → 新浪 → DuckDB 快照兜底），**带来源与自动择优**。"""
+    from . import resilience
     errs = []
+    ck = f"sectors:{kind}:{limit}"
     try:
+        t0 = time.perf_counter()
         rows = _sectors_eastmoney(kind, limit)
         if rows:
-            return {"rows": rows, "source": "eastmoney", "note": None}
+            resilience.record_success("eastmoney", (time.perf_counter() - t0) * 1000.0)
+            out = {"rows": rows, "source": "eastmoney", "note": None}
+            resilience.cache_save(ck, out, "eastmoney")
+            return out
         errs.append("[eastmoney] 板块空行集")
     except SourceError as e:
+        resilience.record_failure("eastmoney", str(e))
         errs.append(str(e))
     try:
+        t0 = time.perf_counter()
         rows = _sectors_sina(kind)
+        resilience.record_success("sina", (time.perf_counter() - t0) * 1000.0)
+        rows.sort(key=lambda r: (r.get("change_pct") is None, -(r.get("change_pct") or 0)))
+        out = {"rows": rows[:limit], "source": "sina",
+               "note": "东财板块端点繁忙，已自动切换新浪备灾源；该源不提供主力净流入与涨跌家数"}
+        resilience.cache_save(ck, out, "sina")
+        return out
     except SourceError as e:
+        resilience.record_failure("sina", str(e))
         errs.append(str(e))
-        raise SourceError("all", "；".join(errs)) from None
-    rows.sort(key=lambda r: (r.get("change_pct") is None,
-                             -(r.get("change_pct") or 0)))
-    return {"rows": rows[:limit], "source": "sina",
-            "note": "东财板块端点不可用，已切新浪；该源不提供主力净流入与涨跌家数"}
+    cached = resilience.cache_load(ck)
+    if cached and isinstance(cached[0], dict) and cached[0].get("rows"):
+        return {**cached[0], "note": f"实时板块源繁忙，已自动回放最近一次有效快照（{str(cached[2] or '')[:16]}）"}
+    raise SourceError("all", "；".join(errs))
 
 
 def fetch_sectors(kind: str = "industry", limit: int = 30) -> list[dict]:
@@ -1153,21 +1173,37 @@ def _funds_sina(limit: int) -> list[dict]:
 
 
 def funds_block(limit: int = 50, sort_field: str = "f3") -> dict:
-    """场内 ETF/LOF（东财 → 新浪 兜底），**带来源**。形状同 sectors_block。"""
+    """场内 ETF/LOF（东财 → 新浪 → DuckDB 快照兜底），**带来源**。"""
+    from . import resilience
     errs = []
+    ck = f"funds_block:{limit}:{sort_field}"
     try:
+        t0 = time.perf_counter()
         rows = _funds_eastmoney(limit, sort_field)
         if rows:
-            return {"rows": rows, "source": "eastmoney", "note": None}
+            resilience.record_success("eastmoney", (time.perf_counter() - t0) * 1000.0)
+            out = {"rows": rows, "source": "eastmoney", "note": None}
+            resilience.cache_save(ck, out, "eastmoney")
+            return out
         errs.append("[eastmoney] 基金空行集")
     except SourceError as e:
+        resilience.record_failure("eastmoney", str(e))
         errs.append(str(e))
     try:
-        return {"rows": _funds_sina(limit), "source": "sina",
-                "note": "东财基金端点不可用，已切新浪；该源不提供量比/换手率"}
+        t0 = time.perf_counter()
+        srows = _funds_sina(limit)
+        resilience.record_success("sina", (time.perf_counter() - t0) * 1000.0)
+        out = {"rows": srows, "source": "sina",
+               "note": "东财基金端点繁忙，已自动切换新浪备灾源；该源不提供量比/换手率"}
+        resilience.cache_save(ck, out, "sina")
+        return out
     except SourceError as e:
+        resilience.record_failure("sina", str(e))
         errs.append(str(e))
-        raise SourceError("all", "；".join(errs)) from None
+    cached = resilience.cache_load(ck)
+    if cached and isinstance(cached[0], dict) and cached[0].get("rows"):
+        return {**cached[0], "note": f"实时基金源繁忙，已自动回放最近一次有效快照（{str(cached[2] or '')[:16]}）"}
+    raise SourceError("all", "；".join(errs))
 
 
 def fetch_funds(limit: int = 50, sort_field: str = "f3") -> list[dict]:

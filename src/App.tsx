@@ -2,28 +2,33 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type CalendarStatus, type SearchHit } from "./api";
 import { Badge, ErrorBoundary } from "./components/ui";
 import { fmt, pct, trendClass } from "./lib/format";
+import { DataToolbox13View } from "./views/DataToolbox13View";
 import { DiagnosticsView } from "./views/Diagnostics";
 import { FundView } from "./views/Fund";
+import { Macro8View } from "./views/Macro8View";
 import { MarketHub, type MarketTabId } from "./views/MarketHub";
 import { PortfolioView } from "./views/Portfolio";
 import { StockView } from "./views/StockView";
 import { StrategyHub, type StrategyTabId } from "./views/StrategyHub";
-import { Value300Hub, type Value300TabId } from "./views/Value300Hub";
+import { Chains5Panel, NewsView, VipAndResiliencePanel } from "./views/V300Panels";
 import { WatchlistHub, type WatchlistTabId } from "./views/WatchlistHub";
 import { WorkbenchHub, type WorkbenchTabId } from "./views/WorkbenchHub";
 
-/** 对齐洞见财富 App 的 6 大一级主域 + 投研资讯域 + 2 个下钻详情页（不占主导航位）。 */
-type DomainKey = "workbench" | "market" | "watchlist" | "v300" | "strategy" | "holdings" | "system";
+/** 10 大零跳转清晰主域 + 2 个下钻详情页（每个分类内部二级内容 100% 原地展示）。 */
+type DomainKey = "workbench" | "market" | "data" | "macro" | "chains" | "watchlist" | "news" | "strategy" | "holdings" | "system";
 type RouteKey = DomainKey | "stock" | "fund";
 
 const NAV: { key: DomainKey; label: string; hint: string; icon: string }[] = [
-  { key: "workbench", label: "工作台", hint: "监控 / 信号 / 异动 / 复盘", icon: "M3 3h7v7H3zM14 3h7v4h-7zM14 10h7v11h-7zM3 13h7v8H3z" },
-  { key: "market", label: "市场", hint: "当日温度 / 长周期 / 板块 / ETF资金 / 估值 / 黄金坑 / 宏观 / 期权", icon: "M3 17l6-6 4 4 7-7M14 8h7v7" },
-  { key: "watchlist", label: "自选", hint: "我的池 / 拐点·趋势·量势·背离 / 选股器 / 活跃榜 / 溢价 / 额度宝", icon: "M12 3l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L12 17l-5.6 3.2 1.3-6.3L3 9.6l6.3-.7z" },
-  { key: "v300", label: "投研·资讯", hint: "13工具箱 / 行业宽度 / LOF套利 / 8类宏观 / 5大产业链 / 财经早餐 / 会员", icon: "M4 5h16M4 12h16M4 19h10" },
+  { key: "workbench", label: "工作台", hint: "监控 / 信号 / 异动 / 复盘总览", icon: "M3 3h7v7H3zM14 3h7v4h-7zM14 10h7v11h-7zM3 13h7v8H3z" },
+  { key: "market", label: "行情", hint: "温度 / ETF / 股票(A港美) / 场外基金 / 热力图 / LOF套利 / 可转债 / 估值 / 期权", icon: "M3 17l6-6 4 4 7-7M14 8h7v7" },
+  { key: "data", label: "数据", hint: "13 个投研工具箱（情绪周期/大盘资金/行业宽度/个股资金/热度/机构/全天候/大模型/地图）", icon: "M4 6h16M4 12h10M4 18h14M18 11v8M15 15h6" },
+  { key: "macro", label: "宏观", hint: "8 类宏观经济数据（A股/美股/黄金/经济周期/运行/三驾马车/AI宏观/AI房价）", icon: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM2 12h20M12 2a15 15 0 0 1 0 20M12 2a15 15 0 0 0 0 20" },
+  { key: "chains", label: "产业链", hint: "5 大经济周期 × 8 大行业产业链思维导图与龙头行情", icon: "M6 6h4v4H6zM14 6h4v4h-4zM10 14h4v4h-4zM10 8h4M8 10v4h2M16 10v4h-2" },
+  { key: "watchlist", label: "自选", hint: "我的池(四笔钱) / 4大基金扫描 / 选股器 / 活跃榜 / 折溢价 / 额度宝", icon: "M12 3l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L12 17l-5.6 3.2 1.3-6.3L3 9.6l6.3-.7z" },
+  { key: "news", label: "资讯", hint: "财经早餐（涨跌分布/涨停趋势/明日主线/投资日历）/ 7×24快讯 / 投研专栏", icon: "M4 5h16M4 12h16M4 19h10" },
   { key: "strategy", label: "策略", hint: "策略池 / A股约束回测 / 择时矩阵", icon: "M3 12a9 9 0 1 1 3 6.7M3 12l4 3M12 7v5l3 2" },
   { key: "holdings", label: "持仓", hint: "持仓评估 / 相关性 / 交易账本 / CSV导入", icon: "M4 7h16v13H4zM8 7V4h8v3M4 12h16" },
-  { key: "system", label: "系统", hint: "15项数据源诊断 / 更新 / 口径边界", icon: "M12 8v5m0 3.5v.5M10.3 3.9L2.6 17a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" },
+  { key: "system", label: "会员与系统", hint: "会员中心(Lite/Pro/Ultra) / 全平台数据源备灾监控 / 自检与更新", icon: "M12 8v5m0 3.5v.5M10.3 3.9L2.6 17a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" },
 ];
 
 function Icon({ d }: { d: string }) {
@@ -192,7 +197,6 @@ export default function App() {
   const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTabId>(boot.workbenchTab);
   const [marketTab, setMarketTab] = useState<MarketTabId>(boot.marketTab);
   const [watchlistTab, setWatchlistTab] = useState<WatchlistTabId>(boot.watchlistTab);
-  const [v300Tab, setV300Tab] = useState<Value300TabId>("toolbox");
   const [strategyTab, setStrategyTab] = useState<StrategyTabId>(boot.strategyTab);
   const [legacyRegimeAll, setLegacyRegimeAll] = useState<boolean>(boot.legacyRegimeAll);
 
@@ -248,7 +252,6 @@ export default function App() {
       setLegacyRegimeAll(false);
     }
     if (d === "watchlist" && subTab) setWatchlistTab(subTab as WatchlistTabId);
-    if (d === "v300" && subTab) setV300Tab(subTab as Value300TabId);
     if (d === "strategy" && subTab) setStrategyTab(subTab as StrategyTabId);
     if (d === "workbench" && subTab) setWorkbenchTab(subTab as WorkbenchTabId);
   };
@@ -475,6 +478,8 @@ export default function App() {
                 onSelectTab={(t) => { setMarketTab(t); setLegacyRegimeAll(false); }}
                 onPick={goStock}
                 onPickFund={goFund}
+                onBacktest={goBacktest}
+                notify={notify}
                 legacyRegimeAll={legacyRegimeAll}
                 onGotoLegacy={(v) => {
                   if (v === "valuation") openDomain("market", "valuation");
@@ -482,6 +487,26 @@ export default function App() {
                   else if (v === "portfolio") openDomain("holdings");
                   else if (v === "fund") goFund(fundKey ?? "of110022");
                 }}
+              />
+            ) : null}
+
+            {route === "data" ? (
+              <DataToolbox13View
+                onPick={goStock}
+                onPickFund={goFund}
+                onBacktest={goBacktest}
+                notify={notify}
+              />
+            ) : null}
+
+            {route === "macro" ? <Macro8View /> : null}
+
+            {route === "chains" ? (
+              <Chains5Panel
+                onPick={goStock}
+                onPickFund={goFund}
+                onBacktest={goBacktest}
+                notify={notify}
               />
             ) : null}
 
@@ -496,17 +521,7 @@ export default function App() {
               />
             ) : null}
 
-            {route === "v300" ? (
-              <Value300Hub
-                activeTab={v300Tab}
-                onSelectTab={setV300Tab}
-                onNavigate={(dom: string, sub?: string) => openDomain(dom as DomainKey, sub)}
-                onPick={goStock}
-                onPickFund={goFund}
-                onBacktest={goBacktest}
-                notify={notify}
-              />
-            ) : null}
+            {route === "news" ? <NewsView /> : null}
 
             {route === "strategy" ? (
               <StrategyHub
@@ -536,36 +551,39 @@ export default function App() {
             ) : null}
 
             {route === "system" ? (
-              <DiagnosticsView appVersion={appVersion} updateSlot={
-                <div className="stack" style={{ gap: 8 }}>
-                  {info ? (
-                    <div className="note-bar">
-                      发现新版本 v{info.version}
-                      <button className="btn sm" onClick={install} disabled={busy}>
-                        {busy ? "处理中…" : "下载并重启更新"}
+              <div className="stack">
+                <VipAndResiliencePanel notify={notify} />
+                <DiagnosticsView appVersion={appVersion} updateSlot={
+                  <div className="stack" style={{ gap: 8 }}>
+                    {info ? (
+                      <div className="note-bar">
+                        发现新版本 v{info.version}
+                        <button className="btn sm" onClick={install} disabled={busy}>
+                          {busy ? "处理中…" : "下载并重启更新"}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="tiny muted">
+                        {checked ? (msg ?? "已是最新版本。") : "正在检查更新…"}
+                      </div>
+                    )}
+                    <div className="row" style={{ gap: 8 }}>
+                      <button className="btn sm" onClick={recheck} disabled={busy}>
+                        重新检查更新
                       </button>
+                      <span className="tiny muted">
+                        更新源：GitHub Releases（自动升级需要能访问 github.com）
+                      </span>
                     </div>
-                  ) : (
                     <div className="tiny muted">
-                      {checked ? (msg ?? "已是最新版本。") : "正在检查更新…"}
+                      若这里一直显示「连不上更新源」：让维护者把新的
+                      <b> InsightTerminal_x.y.z_x64-setup.exe </b>
+                      发过来，双击覆盖安装即可 —— 程序装在用户目录，数据在
+                      <b> %APPDATA%\InsightTerminal </b>，覆盖安装与升级都不会动它。
                     </div>
-                  )}
-                  <div className="row" style={{ gap: 8 }}>
-                    <button className="btn sm" onClick={recheck} disabled={busy}>
-                      重新检查更新
-                    </button>
-                    <span className="tiny muted">
-                      更新源：GitHub Releases（自动升级需要能访问 github.com）
-                    </span>
                   </div>
-                  <div className="tiny muted">
-                    若这里一直显示「连不上更新源」：让维护者把新的
-                    <b> InsightTerminal_x.y.z_x64-setup.exe </b>
-                    发过来，双击覆盖安装即可 —— 程序装在用户目录，数据在
-                    <b> %APPDATA%\InsightTerminal </b>，覆盖安装与升级都不会动它。
-                  </div>
-                </div>
-              } />
+                } />
+              </div>
             ) : null}
           </ErrorBoundary>
         </main>

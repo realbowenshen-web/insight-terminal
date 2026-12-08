@@ -159,3 +159,53 @@ def test_api_calendar_watchlist_patch_and_signals(monkeypatch, tmp_path):
         assert r_sig.status_code == 200
         assert r_sig.json()["rows"] == []
         assert client.post("/api/workbench/signals/read").status_code == 200
+
+        # 4. 全平台备灾健康度 & 工具箱清单
+        r_res = client.get("/api/resilience/health")
+        assert r_res.status_code == 200
+        assert "providers" in r_res.json()
+
+        r_tb = client.get("/api/v300/toolbox")
+        assert r_tb.status_code == 200
+        assert len(r_tb.json()["tools"]) == 13
+
+
+def test_resilience_failover_circuit_breaker_and_db_replay(monkeypatch, tmp_path):
+    from app import resilience
+    monkeypatch.setenv("INSIGHT_DATA_DIR", str(tmp_path))
+    from app.db import connect, migrate
+    c = connect()
+    try:
+        migrate(c)
+    finally:
+        c.close()
+
+    resilience._HEALTH.clear()
+
+    def bad_src():
+        raise RuntimeError("RemoteDisconnected")
+
+    def good_src():
+        return {"rows": [{"code": "111027"}], "source": "sina_cb"}
+
+    # 第一次失败自动切到 good_src 并落盘 DuckDB
+    out = resilience.run_with_fallback(
+        "test:cb",
+        [("bad_v300", bad_src), ("sina_cb", good_src)],
+        ttl_seconds=0,
+    )
+    assert out["rows"][0]["code"] == "111027"
+    assert out["from_cache"] is False
+
+    # 第二次 bad_src 连续失败触发熔断
+    resilience.record_failure("bad_v300", "again")
+    assert resilience.is_healthy("bad_v300") is False
+
+    # 当全部实时源都挂掉时，自动回放 DuckDB 备灾快照，绝不抛错返回空白
+    out2 = resilience.run_with_fallback(
+        "test:cb",
+        [("bad_v300", bad_src), ("sina_cb", bad_src)],
+        ttl_seconds=0,
+    )
+    assert out2["from_cache"] is True
+    assert out2["rows"][0]["code"] == "111027"

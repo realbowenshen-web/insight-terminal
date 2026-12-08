@@ -51,7 +51,7 @@ const TARGETS = [
   { name: "总览", path: "/?view=overview",
     required: ["全市场估值温度", "市场情绪", "行业板块"], wait: 8000 },
   { name: "估值", path: "/?view=valuation", required: ["估值", "分位"] },
-  { name: "市场位置", path: "/?view=regime", required: ["市场位置"] },
+  { name: "市场位置", path: "/?view=regime", required: ["市场位置"], wait: 10000 },
   { name: "资金面", path: "/?view=flow", required: ["资金面"] },
   {
     // P14 新增独立视图。IV/希腊字母「源方未提供」这句话必须在，

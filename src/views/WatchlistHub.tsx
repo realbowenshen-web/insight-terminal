@@ -11,6 +11,7 @@ import { SubTabBar, type TabDef } from "../components/SubTabBar";
 import { Badge, Chg, Empty, ErrorBox, Loading, Panel, Stat } from "../components/ui";
 import { fmt, money } from "../lib/format";
 import { ScannerView } from "./Scanner";
+import { CbScreenerPanel, LofArbitragePanel } from "./QuotesV300Panels";
 import { WatchlistView } from "./Watchlist";
 
 export type WatchlistTabId =
@@ -22,6 +23,8 @@ export type WatchlistTabId =
   | "scanner"
   | "active"
   | "premium"
+  | "lof_arb"
+  | "cb_radar"
   | "quota";
 
 const WATCHLIST_TABS: TabDef[] = [
@@ -33,6 +36,8 @@ const WATCHLIST_TABS: TabDef[] = [
   { id: "scanner", label: "选股器", hint: "全市场基本面 + 形态三段式选股" },
   { id: "active", label: "活跃榜", hint: "场内基金成交额 / 换手 / 主力净流入排行" },
   { id: "premium", label: "溢价机会", hint: "场内 ETF/LOF/QDII 实时 IOPV 折溢价雷达" },
+  { id: "lof_arb", label: "LOF溢价套利", hint: "LOF 实时折溢价套利与限购状态" },
+  { id: "cb_radar", label: "可转债", hint: "可转债实时行情与备灾雷达" },
   { id: "quota", label: "额度宝", hint: "全量 QDII 单日申购限额监控与放开提醒" },
 ];
 
@@ -548,6 +553,8 @@ export function WatchlistHub({
       {activeTab === "scanner" ? <ScannerView onPick={onPick} /> : null}
       {activeTab === "active" ? <ActiveFundsPanel onPickFund={onPickFund} notify={notify} /> : null}
       {activeTab === "premium" ? <PremiumRadarPanel onPickFund={onPickFund} /> : null}
+      {activeTab === "lof_arb" ? <LofArbitragePanel onPick={onPick} onPickFund={onPickFund} onBacktest={onBacktest} notify={notify} /> : null}
+      {activeTab === "cb_radar" ? <CbScreenerPanel onPick={onPick} onPickFund={onPickFund} onBacktest={onBacktest} notify={notify} /> : null}
       {activeTab === "quota" ? <QuotaBaoPanel onPickFund={onPickFund} notify={notify} /> : null}
       <ContextMenu
         menu={menu}

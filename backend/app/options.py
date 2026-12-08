@@ -131,14 +131,28 @@ def _max_pain(chain: list[dict]) -> float | None:
 
 
 def option_chain(code: str) -> dict:
-    """一只 ETF 的期权 T 型报价。"""
+    """一只 ETF 的期权 T 型报价（含 DuckDB 持久化快照备灾兜底）。"""
     if code not in UNDERLYINGS:
         raise SourceError("eastmoney", f"没有 {code} 的 ETF 期权；可用：{list(UNDERLYINGS)}")
 
-    calls = _side(code, "9")
-    puts = _side(code, "10")
-    if not calls and not puts:
-        raise SourceError("eastmoney", "认购与认沽都为空（非交易日或源方异常）")
+    from . import resilience
+    import time as _time
+    ck = f"option_chain:{code}"
+    t0 = _time.perf_counter()
+    try:
+        calls = _side(code, "9")
+        puts = _side(code, "10")
+        if not calls and not puts:
+            raise SourceError("eastmoney", "认购与认沽都为空（非交易日或源方异常）")
+        resilience.record_success("eastmoney", (_time.perf_counter() - t0) * 1000.0)
+    except SourceError as e:
+        resilience.record_failure("eastmoney", str(e))
+        cached = resilience.cache_load(ck)
+        if cached and isinstance(cached[0], dict) and cached[0].get("chain"):
+            snap = dict(cached[0])
+            snap["source"] = f"eastmoney_push2(备灾快照 {str(cached[2] or '')[:16]})"
+            return snap
+        raise
 
     by_strike: dict[tuple[str, float], dict] = {}
     for c in calls:
@@ -187,7 +201,7 @@ def option_chain(code: str) -> dict:
     front = _front_month(months)
     front_chain = [r for r in chain if r["month"] == front] if front else chain
 
-    return {
+    res = {
         "underlying": code,
         "underlying_name": UNDERLYINGS[code],
         "spot": spot,
@@ -197,12 +211,9 @@ def option_chain(code: str) -> dict:
         "stats": {
             "call_oi": call_oi, "put_oi": put_oi,
             "call_volume": call_vol, "put_volume": put_vol,
-            # PCR 用持仓量：当天到期的合约会把成交量放大，持仓量才代表头寸
             "pcr_oi": round(put_oi / call_oi, 4) if call_oi else None,
             "pcr_volume": round(put_vol / call_vol, 4) if call_vol else None,
             "atm_strike": atm,
-            # 最痛点位按**最近到期月**算：把不同到期日混在一起算，等于把
-            # 一个月的赔付和另一个月的持仓相加，得出的价位没有意义。
             "max_pain": _max_pain(front_chain),
             "max_pain_month": front,
             "contracts": len(chain),
@@ -215,3 +226,5 @@ def option_chain(code: str) -> dict:
         ],
         "as_of": None,
     }
+    resilience.cache_save(ck, res, "eastmoney_push2")
+    return res
